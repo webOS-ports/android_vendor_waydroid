@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 21:10:57 +0100
+Subject: [PATCH] init: mount a tmpfs on /metadata
+
+The container has no metadata partition and /metadata is an empty
+directory of the read-only system image. Android 17 keeps the aconfig
+flag storage in /metadata/aconfig: without it aconfigd cannot create
+the boot copies, every flag lookup fails with ERROR_PACKAGE_NOT_FOUND
+and system_server dies in AdvancedProtectionService ("Invalid feature
+flag").
+
+Mount a tmpfs there in the first stage unless the host already mounted
+something. The contents are rebuilt on each start.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ init/first_stage_init.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/init/first_stage_init.cpp b/init/first_stage_init.cpp
+index b4403a1..73b070f 100644
+--- a/init/first_stage_init.cpp
++++ b/init/first_stage_init.cpp
+@@ -425,6 +425,9 @@ int FirstStageMain(int argc, char** argv) {
+     // See storage config details at http://source.android.com/devices/storage/
+     CHECKCALL(REMOUNT_OR_MOUNT("tmpfs", "/mnt", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV,
+                                "mode=0755,uid=0,gid=1000"));
++    // Waydroid has no metadata partition; aconfigd needs a writable /metadata
++    REMOUNT_OR_MOUNT("tmpfs", "/metadata", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV,
++                     "mode=0771,uid=0,gid=1000");
+     // /mnt/vendor is used to mount vendor-specific partitions that can not be
+     // part of the vendor partition, e.g. because they are mounted read-write.
+     CHECKCALL(mkdir("/mnt/vendor", 0755));

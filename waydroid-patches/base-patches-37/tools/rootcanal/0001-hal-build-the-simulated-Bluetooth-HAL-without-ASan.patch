@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 21:19:04 +0100
+Subject: [PATCH] hal: build the simulated Bluetooth HAL without ASan
+
+rootcanal_defaults turns the address sanitizer on, while libbt-rootcanal,
+which the service links whole, turns it off. On Android 17 the service
+then dies in its static constructors, in
+rootcanal::DeviceBoutique::Register(), with an ASan SEGV, init restarts
+it forever and com.android.bluetooth aborts because no HAL appears.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ hal/Android.bp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/hal/Android.bp b/hal/Android.bp
+index 5c48d28..cdffa71 100644
+--- a/hal/Android.bp
++++ b/hal/Android.bp
+@@ -27,6 +27,9 @@ cc_library_static {
+ cc_binary {
+     name: "android.hardware.bluetooth@1.1-service.sim",
+     defaults: ["rootcanal_defaults"],
++    sanitize: {
++        address: false,
++    },
+     proprietary: true,
+     relative_install_path: "hw",
+     srcs: [

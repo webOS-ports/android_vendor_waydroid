@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 21:10:57 +0100
+Subject: [PATCH] init: build the first stage into the system init
+
+Android 17 no longer compiles FirstStageMain() into /system/bin/init:
+main() only has it under FIRST_STAGE_INIT or RECOVERY, and otherwise
+aborts with "Second-stage init requires an argument to main()". Waydroid
+has no ramdisk, so LXC starts /system/bin/init without arguments and
+depends on the first stage there, with the container changes it carries.
+
+Build first_stage_init.cpp and the first stage mount sources into
+init_second_stage and define FIRST_STAGE_INIT, as the recovery variant
+does with RECOVERY.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ init/Android.bp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/init/Android.bp b/init/Android.bp
+index 0943afd..7182608 100644
+--- a/init/Android.bp
++++ b/init/Android.bp
+@@ -337,6 +337,13 @@ cc_binary {
+     name: "init_second_stage",
+     defaults: ["init_second_stage_defaults"],
+     static_libs: ["libinit"],
++    // Waydroid has no ramdisk: /init is this binary and runs the first stage too
++    cflags: ["-DFIRST_STAGE_INIT=1"],
++    srcs: [
++        "first_stage_init.cpp",
++        "first_stage_mount.cpp",
++        "first_stage_mount_android.cpp",
++    ],
+     visibility: ["//visibility:any_system_partition"],
+     required: [
+         "init.rc",
