@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheKit <thekit@disroot.org>
+Date: Fri, 6 Nov 2026 20:29:35 +0200
+Subject: [PATCH] taskbar: no taskbar in per-app host windows
+
+A per-app host window is composed from one task's layers, so the
+taskbar is never seen there. It still reserved the navigation bar
+inset, leaving a gap under every app, and took touches.
+
+Follow the per_app_host_windows setting from the Waydroid platform
+service and only create the taskbar in full UI. Recreating it after
+it was disabled also needs its root layout again, which was only made
+at startup.
+
+Change-Id: I283849e90b9a6066109f9858f49b8c77c6c728d2
+[A17: TaskbarManagerImpl was refactored; the check moved to PerDisplayTaskbarResource.isTaskbarEnabled, the listener uses SettingsCache.getListenableRef, and the root layout re-creation is dropped as the resource keeps it]
+---
+ .../taskbar/PerDisplayTaskbarResource.kt      | 16 +++++++++++---
+ .../launcher3/taskbar/TaskbarManagerImpl.java | 22 +++++++++++++++++++
+ 2 files changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/quickstep/src/com/android/launcher3/taskbar/PerDisplayTaskbarResource.kt b/quickstep/src/com/android/launcher3/taskbar/PerDisplayTaskbarResource.kt
+index 63a3ed4..384c61b 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/PerDisplayTaskbarResource.kt
++++ b/quickstep/src/com/android/launcher3/taskbar/PerDisplayTaskbarResource.kt
+@@ -24,6 +24,7 @@ import android.content.pm.ActivityInfo
+ import android.content.res.Configuration
+ import android.content.res.Configuration.configurationDiffToString
+ import android.os.Trace
++import android.provider.Settings
+ import android.util.Log
+ import android.view.MotionEvent
+ import android.view.WindowManager
+@@ -114,10 +115,16 @@ class PerDisplayTaskbarResource(
+         }
+ 
+     val isTaskbarEnabled: Boolean
+-        get() =
+-            ((sharedState.sysuiStateFlags and SYSUI_STATE_NAVIGATION_BAR_DISABLED) == 0L).also {
+-                if (!it) debugMsg("No taskbar due to SYSUI_STATE_NAVIGATION_BAR_DISABLED")
++        get() {
++            val perAppHostWindows =
++                Settings.Global.getInt(windowContext.contentResolver, PER_APP_HOST_WINDOWS, 0) != 0
++            if (perAppHostWindows) {
++                debugMsg("No taskbar in per-app host windows")
++                return false
+             }
++            return ((sharedState.sysuiStateFlags and SYSUI_STATE_NAVIGATION_BAR_DISABLED) == 0L)
++                .also { if (!it) debugMsg("No taskbar due to SYSUI_STATE_NAVIGATION_BAR_DISABLED") }
++        }
+ 
+     val createTaskbarLatencyLogger = RecreateTaskbarLatencyLogger()
+ 
+@@ -254,6 +261,9 @@ class PerDisplayTaskbarResource(
+     companion object {
+         private const val TAG = "PerDisplayTaskbarResource"
+ 
++        // Published by the Waydroid platform service
++        const val PER_APP_HOST_WINDOWS = "per_app_host_windows"
++
+         /**
+          * All the configurations which do not initiate taskbar recreation. This includes all the
+          * configurations defined in Launcher's manifest entry and
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java b/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java
+index d407b0b..ae127b7 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java
+@@ -140,6 +140,11 @@ public class TaskbarManagerImpl {
+     private static final Uri NAV_BAR_KIDS_MODE = Settings.Secure.getUriFor(
+             Settings.Secure.NAV_BAR_KIDS_MODE);
+ 
++    // Published by the Waydroid platform service. A per-app host window is composed from one
++    // task's layers, so the taskbar would never be seen there: do not create it at all.
++    private static final Uri PER_APP_HOST_WINDOWS_URI = Settings.Global.getUriFor(
++            PerDisplayTaskbarResource.PER_APP_HOST_WINDOWS);
++
+     public static final Uri ENABLE_TASKBAR_URI = LineageSettings.System.getUriFor(
+             LineageSettings.System.ENABLE_TASKBAR);
+ 
+@@ -242,6 +247,7 @@ public class TaskbarManagerImpl {
+ 
+     private boolean mUserUnlocked;
+     private boolean mDeviceUnlocked;
++    private boolean mPerAppHostWindows;
+ 
+     private final AllAppsActionManager mAllAppsActionManager;
+     private AmbientCueRepository mAmbientCueRepository;
+@@ -353,6 +359,12 @@ public class TaskbarManagerImpl {
+                 v -> onSettingChanged(v, TaskbarActivityContext::isInKidsMode));
+         cleanupTasks.addCloseable(getTaskbarUiThread(), navBarKidsModeSafeCloseable);
+ 
++        mPerAppHostWindows = settingsCache.getValue(PER_APP_HOST_WINDOWS_URI);
++        var perAppHostWindowsSafeCloseable = settingsCache
++                .getListenableRef(PER_APP_HOST_WINDOWS_URI)
++                .forEach(getTaskbarUiThread(), this::onPerAppHostWindowsChanged);
++        cleanupTasks.addCloseable(getTaskbarUiThread(), perAppHostWindowsSafeCloseable);
++
+         var enableTaskbarSafeCloseable = settingsCache.getListenableRef(ENABLE_TASKBAR_URI).forEach(
+                 getTaskbarUiThread(),
+                 v -> onTaskbarChanged(v, TaskbarActivityContext::isTaskbarEnabled));
+@@ -501,6 +513,16 @@ public class TaskbarManagerImpl {
+         return Unit.INSTANCE;
+     }
+ 
++    private Unit onPerAppHostWindowsChanged(boolean newValue) {
++        // No taskbar exists while it is disabled, so compare with the last value seen instead
++        if (newValue != mPerAppHostWindows) {
++            mPerAppHostWindows = newValue;
++            mPrimaryResource.debugMsg("Per-app host windows changed! Recreating Taskbar!");
++            recreateTaskbars();
++        }
++        return Unit.INSTANCE;
++    }
++
+     private Unit onTaskbarChanged(boolean newValue,
+             ToBooleanFunction<TaskbarActivityContext> oldValue) {
+         mResources.forEach(resource -> {

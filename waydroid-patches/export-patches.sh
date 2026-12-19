@@ -18,7 +18,7 @@ set -e
 
 LOCALDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 top_dir=$(cd "$LOCALDIR/../../.." && pwd)
-sdkv=${1:-36}
+sdkv=${1:-37}
 export PATCH_DIR="$LOCALDIR/base-patches-${sdkv}"
 
 cd "$top_dir"

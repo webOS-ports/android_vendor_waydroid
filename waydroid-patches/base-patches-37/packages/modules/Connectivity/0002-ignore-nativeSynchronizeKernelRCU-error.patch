@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ziyang Zhou <ziyang.zhou@outlook.com>
+Date: Fri, 27 Feb 2026 07:45:42 +0000
+Subject: [PATCH] ignore nativeSynchronizeKernelRCU error
+
+Change-Id: Iaf57bacb65513e848df1c3492e091bfecb64f0a5
+---
+ .../native/bpfmapjni/com_android_net_module_util_Bpf.cpp      | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/staticlibs/native/bpfmapjni/com_android_net_module_util_Bpf.cpp b/staticlibs/native/bpfmapjni/com_android_net_module_util_Bpf.cpp
+index 055caa2..1b3b71e 100644
+--- a/staticlibs/native/bpfmapjni/com_android_net_module_util_Bpf.cpp
++++ b/staticlibs/native/bpfmapjni/com_android_net_module_util_Bpf.cpp
+@@ -139,9 +139,7 @@ static jboolean com_android_net_module_util_BpfMap_nativeFindMapEntry(JNIEnv *en
+ static jint com_android_net_module_util_BpfMap_nativeSynchronizeKernelRCU(JNIEnv *env,
+                                                                           jclass clazz) {
+     const int pfSocket = socket(AF_KEY, SOCK_RAW | SOCK_CLOEXEC, PF_KEY_V2);
+-    if (pfSocket < 0) return -errno;
+-    // On Linux close() will always close the fd, any error it returns is a previous pending error.
+-    if (close(pfSocket)) return -errno;  // in practice cannot fail
++    if (pfSocket >= 0) close(pfSocket);
+     return 0;
+ }
+ 

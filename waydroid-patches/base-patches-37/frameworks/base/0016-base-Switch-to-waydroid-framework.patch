@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Wed, 8 Jul 2026 17:31:45 +0800
+Subject: [PATCH] base: Switch to waydroid framework
+
+Co-authored-by: SupeChicken666 <me@supechicken666.dev>
+---
+ core/res/Android.bp                                         | 1 +
+ packages/SystemUI/Android.bp                                | 1 +
+ services/Android.bp                                         | 2 ++
+ services/core/Android.bp                                    | 1 +
+ .../java/com/android/server/clipboard/ClipboardService.java | 2 +-
+ .../java/com/android/server/power/PowerManagerService.java  | 2 +-
+ services/java/com/android/server/SystemServer.java          | 6 ++++++
+ 7 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/core/res/Android.bp b/core/res/Android.bp
+index 438c50aef..19e8b6780 100644
+--- a/core/res/Android.bp
++++ b/core/res/Android.bp
+@@ -141,6 +141,7 @@ android_app {
+ 
+     resource_zips: [
+         ":remote-color-resources-arsc-zip",
++        ":framework-waydroid-res",
+     ],
+ 
+     // Create package-export.apk, which other packages can use to get
+diff --git a/packages/SystemUI/Android.bp b/packages/SystemUI/Android.bp
+index 9382f88c3..109c8db9e 100644
+--- a/packages/SystemUI/Android.bp
++++ b/packages/SystemUI/Android.bp
+@@ -573,6 +573,7 @@ android_library {
+         "uilatencystats_flags_core_java_lib",
+         "personalcontext_ace_visualizer",
+         "vendor.lineage.powershare-V1-java",
++        "framework-waydroid.static",
+     ],
+     enable_ksp: true,
+     annotation_processor_flags: [
+diff --git a/services/Android.bp b/services/Android.bp
+index a34e4906f..b5be50335 100644
+--- a/services/Android.bp
++++ b/services/Android.bp
+@@ -159,6 +159,7 @@ filegroup {
+         ":services.voiceinteraction-sources",
+         ":services.wallpapereffectsgeneration-sources",
+         ":services.wifi-sources",
++        ":services.waydroid-sources",
+         ":framework-pm-common-shared-srcs",
+         ":framework-minus-apex-aconfig-srcjars",
+     ],
+@@ -360,6 +361,7 @@ java_library {
+         "services.usb",
+         "services.voiceinteraction",
+         "services.wallpapereffectsgeneration",
++        "services.waydroid",
+         "services.wifi",
+         "service-blobstore",
+         "service-jobscheduler",
+diff --git a/services/core/Android.bp b/services/core/Android.bp
+index e0d9728b1..d24e6b5f9 100644
+--- a/services/core/Android.bp
++++ b/services/core/Android.bp
+@@ -275,6 +275,7 @@ java_library_static {
+         "trust_token",
+         "ambientcontext_flags_lib",
+         "vendor.waydroid.window-V1.2-java",
++        "framework-waydroid.static",
+     ],
+     javac_shard_size: 50,
+     javacflags: [
+diff --git a/services/core/java/com/android/server/clipboard/ClipboardService.java b/services/core/java/com/android/server/clipboard/ClipboardService.java
+index e5e1ff893..6acf0db1e 100644
+--- a/services/core/java/com/android/server/clipboard/ClipboardService.java
++++ b/services/core/java/com/android/server/clipboard/ClipboardService.java
+@@ -127,7 +127,7 @@ import java.util.List;
+ import java.util.concurrent.TimeUnit;
+ import java.util.function.Consumer;
+ 
+-import lineageos.waydroid.WaydroidClipboard;
++import id.waydro.waydroid.WaydroidClipboard;
+ 
+ /**
+  * Implementation of the clipboard for copy and paste.
+diff --git a/services/core/java/com/android/server/power/PowerManagerService.java b/services/core/java/com/android/server/power/PowerManagerService.java
+index aab2d0f63..2897ca709 100644
+--- a/services/core/java/com/android/server/power/PowerManagerService.java
++++ b/services/core/java/com/android/server/power/PowerManagerService.java
+@@ -168,7 +168,7 @@ import com.android.server.wm.WindowManagerInternal;
+ import dalvik.annotation.optimization.NeverCompile;
+ 
+ import lineageos.providers.LineageSettings;
+-import lineageos.waydroid.Hardware;
++import id.waydro.waydroid.Hardware;
+ 
+ import java.io.FileDescriptor;
+ import java.io.PrintWriter;
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index 4bb406fc5..b49e39ba4 100644
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -347,6 +347,8 @@ import java.util.TreeSet;
+ import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.Future;
+ 
++import id.waydro.server.WaySystemServer;
++
+ /**
+  * Entry point to {@code system_server}.
+  */
+@@ -3168,6 +3170,10 @@ public final class SystemServer implements Dumpable {
+             reportWtf("Making " + externalServer + " ready", e);
+         }
+ 
++        t.traceBegin("startWaydroidServices");
++        WaySystemServer.startServices(context, mSystemServiceManager);
++        t.traceEnd();
++
+         // It is now time to start up the app processes...
+ 
+         t.traceBegin("MakeLockSettingsServiceReady");

@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SupeChicken666 <me@supechicken666.dev>
+Date: Sat, 2 May 2026 21:38:34 +0800
+Subject: [PATCH] Fix building for drm-ffi
+
+Signed-off-by: SupeChicken666 <me@supechicken666.dev>
+---
+ crates/drm-ffi/src/syncobj.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/drm-ffi/src/syncobj.rs b/crates/drm-ffi/src/syncobj.rs
+index 5334944d3..b1cee07ee 100644
+--- a/crates/drm-ffi/src/syncobj.rs
++++ b/crates/drm-ffi/src/syncobj.rs
+@@ -54,6 +54,7 @@ pub fn handle_to_fd(
+         },
+         fd: 0,
+         pad: 0,
++        point: 0,
+     };
+ 
+     unsafe {
+@@ -78,6 +79,7 @@ pub fn fd_to_handle(
+         },
+         fd: syncobj_fd.as_raw_fd(),
+         pad: 0,
++        point: 0,
+     };
+ 
+     unsafe {

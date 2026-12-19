@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 20:08:09 +0100
+Subject: [PATCH] Android.bp: set min_sdk_version on libgbm and libgbm_sys
+
+Android 17's display_safety APEXes link them, which needs
+min_sdk_version 35.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ Android.bp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/Android.bp b/Android.bp
+index be861f3..3b5e72e 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -162,6 +162,7 @@ cc_defaults {
+ 
+ cc_library {
+     name: "libgbm",
++    min_sdk_version: "35",
+     defaults: ["minigbm_defaults"],
+     host_supported: true,
+ 
+@@ -203,6 +204,7 @@ cc_library {
+ // Rust bindings to minigbm, generated in a way compatible with gbm crate.
+ rust_bindgen {
+     name: "libgbm_sys",
++    min_sdk_version: "35",
+     crate_name: "gbm_sys",
+     wrapper_src: "rust/gbm_wrapper.h",
+     source_stem: "bindings",
