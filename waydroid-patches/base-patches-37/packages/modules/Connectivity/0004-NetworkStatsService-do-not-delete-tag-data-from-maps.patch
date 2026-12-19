@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 22:22:45 +0100
+Subject: [PATCH] NetworkStatsService: do not delete tag data from maps that
+ are not there
+
+The getters of the bpf maps return null when a map cannot be opened,
+after a Log.wtf. That is the normal state in a container whose host
+denies the maps (kernel.unprivileged_bpf_disabled=1) or whose kernel is
+too old for them. Removing a uid then crashes: deleteKernelTagData()
+calls forEach() on the null map, the NullPointerException is not caught
+and system_server restarts, taking every app down, each time an app is
+uninstalled (seen on the lineage-20 images).
+
+Return early when the maps are missing.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../src/com/android/server/net/NetworkStatsService.java      | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/service-t/src/com/android/server/net/NetworkStatsService.java b/service-t/src/com/android/server/net/NetworkStatsService.java
+index 14809fb..62d5347 100644
+--- a/service-t/src/com/android/server/net/NetworkStatsService.java
++++ b/service-t/src/com/android/server/net/NetworkStatsService.java
+@@ -2819,6 +2819,7 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+ 
+     private <K extends StatsMapKey, V extends StatsMapValue> void deleteStatsMapTagData(
+             IBpfMap<K, V> statsMap, int uid) {
++        if (statsMap == null) return;
+         try {
+             statsMap.forEach((key, value) -> {
+                 if (key.uid == uid) {
+@@ -2839,6 +2840,10 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+      * @param uid
+      */
+     private void deleteKernelTagData(int uid) {
++        // The maps are null where the kernel or the host denies them (Waydroid)
++        if (mCookieTagMap == null || mUidCounterSetMap == null || mAppUidStatsMap == null) {
++            return;
++        }
+         try {
+             mCookieTagMap.forEach((key, value) -> {
+                 // If SkDestroyListener deletes the socket tag while this code is running,

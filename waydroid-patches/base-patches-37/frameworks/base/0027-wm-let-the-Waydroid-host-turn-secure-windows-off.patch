@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 22:22:46 +0100
+Subject: [PATCH] wm: let the Waydroid host turn secure windows off
+
+A window with FLAG_SECURE gets a protected buffer, which the Wayland
+compositor of the host cannot take: the surface comes out empty, as
+banking and DRM apps show. Android 17 can treat secure windows as
+ordinary ones (Settings.Secure.DISABLE_SECURE_WINDOWS), but only reads
+that setting on a debuggable build, and the host starts the container
+with ro.debuggable=0.
+
+Take the choice from ro.waydroid.disable_secure_windows as well, which
+the host sets in the container's properties, on any build.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../com/android/server/wm/WindowManagerService.java   | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/services/core/java/com/android/server/wm/WindowManagerService.java b/services/core/java/com/android/server/wm/WindowManagerService.java
+index e0fb1bb17..d18133501 100644
+--- a/services/core/java/com/android/server/wm/WindowManagerService.java
++++ b/services/core/java/com/android/server/wm/WindowManagerService.java
+@@ -1058,16 +1058,19 @@ public class WindowManagerService extends IWindowManager.Stub
+         }
+ 
+         void updateDisableSecureWindows() {
+-            if (!SystemProperties.getBoolean(SYSTEM_DEBUGGABLE, false)) {
++            // Waydroid: the host can turn secure windows off, it cannot show them
++            final boolean hostDisabled =
++                    SystemProperties.getBoolean("ro.waydroid.disable_secure_windows", false);
++            if (!hostDisabled && !SystemProperties.getBoolean(SYSTEM_DEBUGGABLE, false)) {
+                 return;
+             }
+ 
+-            boolean disableSecureWindows;
++            boolean disableSecureWindows = hostDisabled;
+             try {
+-                disableSecureWindows = Settings.Secure.getIntForUser(mContext.getContentResolver(),
++                disableSecureWindows |= Settings.Secure.getIntForUser(mContext.getContentResolver(),
+                         Settings.Secure.DISABLE_SECURE_WINDOWS, 0) != 0;
+             } catch (Settings.SettingNotFoundException e) {
+-                disableSecureWindows = false;
++                // keep the host's choice
+             }
+             if (mDisableSecureWindows == disableSecureWindows) {
+                 return;
