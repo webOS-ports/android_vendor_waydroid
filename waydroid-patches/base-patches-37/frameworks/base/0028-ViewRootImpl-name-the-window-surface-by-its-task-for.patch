@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 05:55:02 +0100
+Subject: [PATCH] ViewRootImpl: name the window surface by its task for
+ Waydroid
+
+The Waydroid hwcomposer tells windows apart by the name of their
+layer, "TID:<task>#<package>/<component>", which WindowStateAnimator
+gave the surface of a window. In Android 17 the client makes that
+surface itself (ViewRootImpl.createSurfaceControl) and names it
+"VRI-<title>", so the hwcomposer found no layer of a task, opened no
+window on the host and every app stayed on the host's launch splash,
+while Android itself drew.
+
+Name the surface in ViewRootImpl the way WindowStateAnimator did: by
+the task of the activity the window belongs to, "SystemDialog#" for
+system dialogs, and the bare title otherwise.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ core/java/android/view/ViewRootImpl.java | 37 +++++++++++++++++++++++-
+ 1 file changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
+index f4c299953..0f959d7ff 100644
+--- a/core/java/android/view/ViewRootImpl.java
++++ b/core/java/android/view/ViewRootImpl.java
+@@ -10079,6 +10079,41 @@ public final class ViewRootImpl implements ViewParent,
+         return viewVisibility == View.VISIBLE && mSurfaceControl.isValid() ? mSurfaceControl : null;
+     }
+ 
++    /**
++     * The layer name in the form the Waydroid hwcomposer tells windows apart by:
++     * "TID:<task>#<pkg>/<component>" for a window of a task.
++     */
++    @NonNull
++    private String getWaydroidLayerName() {
++        final String title = getTitle().toString();
++        int taskId = -1;
++        // The window of an activity, or a dialog of one, carries its token.
++        final IBinder token = mWindowAttributes.token;
++        if (token != null) {
++            taskId = android.app.ActivityClient.getInstance().getTaskForActivity(token, false);
++        }
++        // A panel carries its parent window instead; its view knows the activity.
++        Context context = mView != null ? mView.getContext() : mContext;
++        while (taskId == -1 && context != null) {
++            if (context instanceof android.app.Activity) {
++                taskId = ((android.app.Activity) context).getTaskId();
++                break;
++            }
++            context = context instanceof android.content.ContextWrapper
++                    ? ((android.content.ContextWrapper) context).getBaseContext() : null;
++        }
++        if (taskId != -1) {
++            return "TID:" + taskId + "#" + title;
++        }
++        final int type = mWindowAttributes.type;
++        if (type == WindowManager.LayoutParams.TYPE_SYSTEM_ERROR
++                || type == WindowManager.LayoutParams.TYPE_SYSTEM_DIALOG
++                || type == WindowManager.LayoutParams.TYPE_SYSTEM_ALERT) {
++            return "SystemDialog#" + title;
++        }
++        return title;
++    }
++
+     @NonNull
+     private SurfaceControl createSurfaceControl() {
+         // The surface is visible by default (replace default HIDDEN flag).
+@@ -10089,7 +10124,7 @@ public final class ViewRootImpl implements ViewParent,
+         }
+         final SurfaceControl.Builder builder = new SurfaceControl.Builder()
+                 .setCallsite("ViewRootImpl.createSurfaceControl")
+-                .setName("VRI-" + getTitle())
++                .setName(getWaydroidLayerName())
+                 .setFlags(surfaceFlags)
+                 .setFormat((mWindowAttributes.flags
+                         & WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED) != 0
