@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 15:52:44 +0100
+Subject: [PATCH] ConsumerIrService: do not crash without an IR HAL
+
+A Waydroid host hands its android.hardware.consumerir feature file to
+the container. ConsumerIrService only knows the AIDL HAL; on a host
+whose IR HAL is HIDL it found none and threw, which is fatal in
+system_server: Android restarted in a loop on a Xiaomi Mi A1.
+
+Log it instead. hasIrEmitter() stays false.
+
+Change-Id: I8cf2811576b47972fbde23ca6418a4f536e25340
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ services/core/java/com/android/server/ConsumerIrService.java | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/services/core/java/com/android/server/ConsumerIrService.java b/services/core/java/com/android/server/ConsumerIrService.java
+index 63dbaa5b3..1860b2583 100644
+--- a/services/core/java/com/android/server/ConsumerIrService.java
++++ b/services/core/java/com/android/server/ConsumerIrService.java
+@@ -52,7 +52,8 @@ public class ConsumerIrService extends IConsumerIrService.Stub {
+ 
+         if (mContext.getPackageManager().hasSystemFeature(PackageManager.FEATURE_CONSUMER_IR)) {
+             if (!mHasNativeHal) {
+-                throw new RuntimeException("FEATURE_CONSUMER_IR present, but no IR HAL loaded!");
++                // A Waydroid host can declare the feature for a HIDL HAL.
++                Slog.w(TAG, "FEATURE_CONSUMER_IR present, but no IR HAL loaded!");
+             }
+         } else if (mHasNativeHal) {
+             throw new RuntimeException("IR HAL present, but FEATURE_CONSUMER_IR is not set!");

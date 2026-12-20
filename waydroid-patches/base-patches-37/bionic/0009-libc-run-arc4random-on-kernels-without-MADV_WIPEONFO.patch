@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 15:52:44 +0100
+Subject: [PATCH] libc: run arc4random on kernels without MADV_WIPEONFORK
+
+MADV_WIPEONFORK came with Linux 4.14. On an older host kernel the
+madvise() fails with EINVAL and every process aborted in its first
+arc4random call ("arc4random data MADV_WIPEONFORK failed"), so init of a
+Waydroid container never got past its first lines on a 4.9 kernel.
+
+When the kernel refuses the advice, detect a fork by the process ID and
+wipe the state then, as OpenBSD's arc4random_linux.h does.
+
+Tested on a Xiaomi Mi A1 (kernel 4.9.188): Android 17 boots.
+
+Change-Id: Ifdf89a466d69d117485249c42a486fb220c7d837
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../android/include/arc4random.h              | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/libc/upstream-openbsd/android/include/arc4random.h b/libc/upstream-openbsd/android/include/arc4random.h
+index 1940398ba..60e6dc794 100644
+--- a/libc/upstream-openbsd/android/include/arc4random.h
++++ b/libc/upstream-openbsd/android/include/arc4random.h
+@@ -18,9 +18,12 @@
+  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+  */
+ 
++#include <errno.h>
+ #include <pthread.h>
++#include <string.h>
+ #include <sys/mman.h>
+ #include <sys/prctl.h>
++#include <unistd.h>
+ 
+ #include <async_safe/log.h>
+ 
+@@ -41,8 +44,17 @@ static inline void _getentropy_fail(void) {
+   async_safe_fatal("getentropy failed: %m");
+ }
+ 
++// Set where the kernel has no MADV_WIPEONFORK (before 4.14).
++static pid_t g_arc4random_pid = 0;
++
+ static inline void _rs_forkdetect(void) {
+-  // Not needed thanks to the MADV_WIPEONFORK below.
++  // Not needed where MADV_WIPEONFORK works; see _rs_allocate().
++  if (g_arc4random_pid == 0) return;
++  pid_t pid = getpid();
++  if (g_arc4random_pid != pid) {
++    g_arc4random_pid = pid;
++    if (rs) memset(rs, 0, sizeof(*rs));
++  }
+ }
+ 
+ static inline int _rs_allocate(struct _rs** rsp, struct _rsx** rsxp) {
+@@ -61,7 +73,10 @@ static inline int _rs_allocate(struct _rs** rsp, struct _rsx** rsxp) {
+ 
+   // Equivalent to OpenBSD's minherit(MAP_INHERIT_ZERO).
+   if (madvise(p, size, MADV_WIPEONFORK) == -1) {
+-    async_safe_fatal("arc4random data MADV_WIPEONFORK failed: %m");
++    if (errno != EINVAL) {
++      async_safe_fatal("arc4random data MADV_WIPEONFORK failed: %m");
++    }
++    g_arc4random_pid = getpid();
+   }
+ 
+   // Give the allocation a name to make tombstones more intelligible.

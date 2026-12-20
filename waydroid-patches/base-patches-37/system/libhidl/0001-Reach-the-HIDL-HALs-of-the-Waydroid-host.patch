@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 15:52:45 +0100
+Subject: [PATCH] Reach the HIDL HALs of the Waydroid host
+
+Port to Android 17 of the Waydroid changes carried for Android 13
+(base-patches-33, by Erfan Abdi and Asriel Dreemurr), in one commit:
+
+- use the hwservicemanager behind /dev/host_hwbinder for a HAL that
+  /system/etc/hosthals.xml lists, without waiting for it,
+- look for passthrough implementations of such a HAL in
+  /vendor_extra/lib[64]/hw too.
+
+Tested on a Xiaomi Mi A1 (Halium 9 vendor): the host's mapper@2.0
+passthrough and its allocator are used, and SurfaceFlinger renders on
+the Adreno 506.
+
+Change-Id: Iee44bc51e680cc412a15d0a653f658e8c909615e
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ base/include/hidl/HidlInternal.h           |   4 +
+ transport/HidlBinderSupport.cpp            |  28 +++++-
+ transport/ServiceManagement.cpp            | 106 +++++++++++++++++++--
+ transport/include/hidl/HidlBinderSupport.h |   1 +
+ transport/include/hidl/ServiceManagement.h |   3 +
+ 5 files changed, 127 insertions(+), 15 deletions(-)
+
+diff --git a/base/include/hidl/HidlInternal.h b/base/include/hidl/HidlInternal.h
+index bc11979..9dc2051 100644
+--- a/base/include/hidl/HidlInternal.h
++++ b/base/include/hidl/HidlInternal.h
+@@ -120,21 +120,25 @@ private:
+ #define HAL_LIBRARY_PATH_SYSTEM_64BIT "/system/lib64/hw/"
+ #define HAL_LIBRARY_PATH_SYSTEM_EXT_64BIT "/system_ext/lib64/hw/"
+ #define HAL_LIBRARY_PATH_VENDOR_64BIT "/vendor/lib64/hw/"
++#define HAL_LIBRARY_PATH_VENDOR_EXTRA_64BIT "/vendor_extra/lib64/hw/"
+ #define HAL_LIBRARY_PATH_ODM_64BIT    "/odm/lib64/hw/"
+ #define HAL_LIBRARY_PATH_SYSTEM_32BIT "/system/lib/hw/"
+ #define HAL_LIBRARY_PATH_SYSTEM_EXT_32BIT "/system_ext/lib/hw/"
+ #define HAL_LIBRARY_PATH_VENDOR_32BIT "/vendor/lib/hw/"
++#define HAL_LIBRARY_PATH_VENDOR_EXTRA_32BIT "/vendor_extra/lib/hw/"
+ #define HAL_LIBRARY_PATH_ODM_32BIT    "/odm/lib/hw/"
+ 
+ #if defined(__LP64__)
+ #define HAL_LIBRARY_PATH_SYSTEM HAL_LIBRARY_PATH_SYSTEM_64BIT
+ #define HAL_LIBRARY_PATH_SYSTEM_EXT HAL_LIBRARY_PATH_SYSTEM_EXT_64BIT
+ #define HAL_LIBRARY_PATH_VENDOR HAL_LIBRARY_PATH_VENDOR_64BIT
++#define HAL_LIBRARY_PATH_VENDOR_EXTRA HAL_LIBRARY_PATH_VENDOR_EXTRA_64BIT
+ #define HAL_LIBRARY_PATH_ODM    HAL_LIBRARY_PATH_ODM_64BIT
+ #else
+ #define HAL_LIBRARY_PATH_SYSTEM HAL_LIBRARY_PATH_SYSTEM_32BIT
+ #define HAL_LIBRARY_PATH_SYSTEM_EXT HAL_LIBRARY_PATH_SYSTEM_EXT_32BIT
+ #define HAL_LIBRARY_PATH_VENDOR HAL_LIBRARY_PATH_VENDOR_32BIT
++#define HAL_LIBRARY_PATH_VENDOR_EXTRA HAL_LIBRARY_PATH_VENDOR_EXTRA_32BIT
+ #define HAL_LIBRARY_PATH_ODM    HAL_LIBRARY_PATH_ODM_32BIT
+ #endif
+ 
+diff --git a/transport/HidlBinderSupport.cpp b/transport/HidlBinderSupport.cpp
+index 8b36f1f..2a4ff1a 100644
+--- a/transport/HidlBinderSupport.cpp
++++ b/transport/HidlBinderSupport.cpp
+@@ -267,25 +267,41 @@ sp<IBinder> getOrCreateCachedBinder(::android::hidl::base::V1_0::IBase* ifacePtr
+     return sBnObj;
+ }
+ 
++bool doesSupportHostBinder() {
++    return (access("/dev/host_hwbinder", F_OK|R_OK|W_OK) == 0);
++}
++
+ static bool gThreadPoolConfigured = false;
+ 
+ void configureBinderRpcThreadpool(size_t maxThreads, bool callerWillJoin) {
+-    status_t ret = ProcessState::self()->setThreadPoolConfiguration(
++    bool useHostHwBinder = false;
++    status_t ret = ProcessState::self(useHostHwBinder)->setThreadPoolConfiguration(
+         maxThreads, callerWillJoin /*callerJoinsPool*/);
+     LOG_ALWAYS_FATAL_IF(ret != OK, "Could not setThreadPoolConfiguration: %d", ret);
+ 
++    if (doesSupportHostBinder()){
++        useHostHwBinder = true;
++        status_t ret = ProcessState::self(useHostHwBinder)->setThreadPoolConfiguration(
++            maxThreads, callerWillJoin /*callerJoinsPool*/);
++        LOG_ALWAYS_FATAL_IF(ret != OK, "Could not setThreadPoolConfiguration for Host: %d", ret);
++    }
++
+     gThreadPoolConfigured = true;
+ }
+ 
+ void joinBinderRpcThreadpool() {
+     LOG_ALWAYS_FATAL_IF(!gThreadPoolConfigured,
+                         "HIDL joinRpcThreadpool without calling configureRpcThreadPool.");
+-    IPCThreadState::self()->joinThreadPool();
++    IPCThreadState::self(false)->joinThreadPool();
++    if (doesSupportHostBinder()){
++        IPCThreadState::self(true)->joinThreadPool();
++    }
+ }
+ 
+ int setupBinderPolling() {
+     int fd;
+-    int err = IPCThreadState::self()->setupPolling(&fd);
++    const bool useHostHwBinder = false;
++    int err = IPCThreadState::self(useHostHwBinder)->setupPolling(&fd);
+ 
+     LOG_ALWAYS_FATAL_IF(err != OK, "Failed to setup binder polling: %d (%s)", err, strerror(err));
+ 
+@@ -293,11 +309,13 @@ int setupBinderPolling() {
+ }
+ 
+ status_t handleBinderPoll() {
+-    return IPCThreadState::self()->handlePolledCommands();
++    const bool useHostHwBinder = false;
++    return IPCThreadState::self(useHostHwBinder)->handlePolledCommands();
+ }
+ 
+ void addPostCommandTask(const std::function<void(void)> task) {
+-    IPCThreadState::self()->addPostCommandTask(task);
++    const bool useHostHwBinder = false;
++    IPCThreadState::self(useHostHwBinder)->addPostCommandTask(task);
+ }
+ 
+ }  // namespace hardware
+diff --git a/transport/ServiceManagement.cpp b/transport/ServiceManagement.cpp
+index 84f7b67..693d061 100644
+--- a/transport/ServiceManagement.cpp
++++ b/transport/ServiceManagement.cpp
+@@ -98,6 +98,23 @@ static std::string packageWithoutVersion(const std::string& packageAndVersion) {
+     return packageAndVersion.substr(0, at);
+ }
+ 
++// Whether /system/etc/hosthals.xml lists the package as a HAL of the Waydroid
++// host, and whether the host's comes before the container's own.
++static bool isHostHalAllowed(const std::string& packageName, bool* priority) {
++    static const std::string& hostHals = *[] {
++        auto* content = new std::string;
++        base::ReadFileToString("/system/etc/hosthals.xml", content);
++        return content;
++    }();
++
++    const size_t name = hostHals.find("<name>" + packageName + "</name>");
++    if (name == std::string::npos) return false;
++    const size_t end = hostHals.find("</hal>", name);
++    const size_t prio = hostHals.find("<priority>true</priority>", name);
++    *priority = prio != std::string::npos && end != std::string::npos && prio < end;
++    return true;
++}
++
+ __attribute__((noinline)) static void tryShortenProcessName(const std::string& descriptor) {
+     const static std::string kTasks = "/proc/self/task/";
+ 
+@@ -187,10 +204,19 @@ void onRegistration(const std::string& packageName, const std::string& interface
+ }  // details
+ 
+ sp<IServiceManager1_0> defaultServiceManager() {
+-    return defaultServiceManager1_2();
++    return defaultServiceManager1_2(false);
+ }
+ sp<IServiceManager1_1> defaultServiceManager1_1() {
+-    return defaultServiceManager1_2();
++    return defaultServiceManager1_2(false);
++}
++sp<IServiceManager1_2> defaultServiceManager1_2() {
++    return defaultServiceManager1_2(false);
++}
++sp<IServiceManager1_0> defaultServiceManager(bool useHostHwBinder) {
++    return defaultServiceManager1_2(useHostHwBinder);
++}
++sp<IServiceManager1_1> defaultServiceManager1_1(bool useHostHwBinder) {
++    return defaultServiceManager1_2(useHostHwBinder);
+ }
+ static bool isServiceManager(const hidl_string& fqName) {
+     return fqName == IServiceManager1_0::descriptor || fqName == IServiceManager1_1::descriptor ||
+@@ -345,10 +371,38 @@ struct NoHwServiceManager : public IServiceManager1_2, hidl_death_recipient {
+     std::map<std::string, std::set<sp<IServiceNotification>>> mServiceNotifications;
+ };
+ 
+-sp<IServiceManager1_2> defaultServiceManager1_2() {
++// The hwservicemanager of the Waydroid host, reached through /dev/host_hwbinder.
++static sp<IServiceManager1_2> hostServiceManager1_2() {
++    using android::hidl::manager::V1_2::BnHwServiceManager;
++    using android::hidl::manager::V1_2::BpHwServiceManager;
++
++    static std::mutex& gHostServiceManagerLock = *new std::mutex;
++    static sp<IServiceManager1_2>& gHostServiceManager = *new sp<IServiceManager1_2>;
++
++    std::lock_guard<std::mutex> _l(gHostServiceManagerLock);
++    if (gHostServiceManager != nullptr) {
++        return gHostServiceManager;
++    }
++    if (access("/dev/host_hwbinder", F_OK | R_OK | W_OK) != 0) {
++        return nullptr;
++    }
++    // The host is not waited for: it runs before the container does.
++    gHostServiceManager = fromBinder<IServiceManager1_2, BpHwServiceManager, BnHwServiceManager>(
++            ProcessState::self(true)->getContextObject(nullptr));
++    if (gHostServiceManager == nullptr) {
++        LOG(ERROR) << "No hwservicemanager on the host.";
++    }
++    return gHostServiceManager;
++}
++
++sp<IServiceManager1_2> defaultServiceManager1_2(bool useHostHwBinder) {
+     using android::hidl::manager::V1_2::BnHwServiceManager;
+     using android::hidl::manager::V1_2::BpHwServiceManager;
+ 
++    if (useHostHwBinder) {
++        return hostServiceManager1_2();
++    }
++
+     static std::mutex& gDefaultServiceManagerLock = *new std::mutex;
+     static sp<IServiceManager1_2>& gDefaultServiceManager = *new sp<IServiceManager1_2>;
+ 
+@@ -374,7 +428,7 @@ sp<IServiceManager1_2> defaultServiceManager1_2() {
+         while (gDefaultServiceManager == nullptr) {
+             gDefaultServiceManager =
+                 fromBinder<IServiceManager1_2, BpHwServiceManager, BnHwServiceManager>(
+-                    ProcessState::self()->getContextObject(nullptr));
++                    ProcessState::self(false)->getContextObject(nullptr));
+             if (gDefaultServiceManager == nullptr) {
+                 LOG(ERROR) << "Waited for hwservicemanager, but got nullptr.";
+                 sleep(1);
+@@ -499,6 +553,7 @@ struct PassthroughServiceManager : IServiceManager1_1 {
+ 
+         std::string packageAndVersion = fqName.substr(0, idx);
+         std::string ifaceName = fqName.substr(idx + strlen("::"));
++        std::string packageName = fqName.substr(0, fqName.find("@"));
+ 
+         const std::string prefix = packageAndVersion + "-impl";
+         const std::string sym = "HIDL_FETCH_" + ifaceName;
+@@ -509,12 +564,18 @@ struct PassthroughServiceManager : IServiceManager1_1 {
+         dlerror(); // clear
+ 
+         static std::string halLibPathVndkSp = details::getVndkSpHwPath();
+-        std::vector<std::string> paths = {HAL_LIBRARY_PATH_ODM, HAL_LIBRARY_PATH_VENDOR,
+-                                          halLibPathVndkSp,
++        // A HAL of the Waydroid host is also looked for in the host's vendor.
++        bool hostHalPriority = false;
++        const bool isHostHal = isHostHalAllowed(packageName, &hostHalPriority);
++        std::vector<std::string> paths = {HAL_LIBRARY_PATH_ODM};
++        if (isHostHal && hostHalPriority) paths.push_back(HAL_LIBRARY_PATH_VENDOR_EXTRA);
++        paths.push_back(HAL_LIBRARY_PATH_VENDOR);
++        if (isHostHal && !hostHalPriority) paths.push_back(HAL_LIBRARY_PATH_VENDOR_EXTRA);
++        paths.push_back(halLibPathVndkSp);
+ #ifndef __ANDROID_VNDK__
+-                                          HAL_LIBRARY_PATH_SYSTEM, HAL_LIBRARY_PATH_SYSTEM_EXT
++        paths.push_back(HAL_LIBRARY_PATH_SYSTEM);
++        paths.push_back(HAL_LIBRARY_PATH_SYSTEM_EXT);
+ #endif
+-        };
+ 
+         if (details::isTrebleTestingOverride()) {
+             // Load HAL implementations that are statically linked
+@@ -747,7 +808,7 @@ struct Waiter : IServiceNotification {
+         // that thread, it will block forever because we hung up the one and only
+         // binder thread on a condition variable that can only be notified by an
+         // incoming binder call.
+-        if (IPCThreadState::self()->isOnlyBinderThread()) {
++        if (IPCThreadState::self(false)->isOnlyBinderThread()) {
+             LOG(WARNING) << "Can't efficiently wait for " << mInterfaceName << "/"
+                          << mInstanceName << ", because we are called from "
+                          << "the only binder thread in this process.";
+@@ -901,7 +962,19 @@ sp<::android::hidl::base::V1_0::IBase> getRawServiceInternal(const std::string&
+     if (kIsRecovery) {
+         transport = Transport::PASSTHROUGH;
+     } else {
+-        sm = defaultServiceManager1_1();
++        // A HAL listed in hosthals.xml is asked for at the Waydroid host too:
++        // there first if it has priority, there last if not.
++        bool hostHalPriority = false;
++        bool isHostHal = false;
++        if (doesSupportHostBinder()) {
++            isHostHal = isHostHalAllowed(descriptor.substr(0, descriptor.find("@")),
++                                         &hostHalPriority);
++        }
++        sm = defaultServiceManager1_1(isHostHal && hostHalPriority);
++        if (sm == nullptr && isHostHal && hostHalPriority) {
++            isHostHal = false;
++            sm = defaultServiceManager1_1(false);
++        }
+         if (sm == nullptr) {
+             ALOGE("getService: defaultServiceManager() is null");
+             return nullptr;
+@@ -915,6 +988,19 @@ sp<::android::hidl::base::V1_0::IBase> getRawServiceInternal(const std::string&
+             return nullptr;
+         }
+         transport = transportRet;
++        if (isHostHal && transport == Transport::EMPTY) {
++            sp<IServiceManager1_1> other = defaultServiceManager1_1(!hostHalPriority);
++            if (other != nullptr) {
++                Return<Transport> otherRet = other->getTransport(descriptor, instance);
++                if (!otherRet.isOk()) {
++                    ALOGE("getService: defaultServiceManager()->getTransport returns %s",
++                          otherRet.description().c_str());
++                    return nullptr;
++                }
++                sm = other;
++                transport = otherRet;
++            }
++        }
+     }
+ 
+     const bool vintfHwbinder = (transport == Transport::HWBINDER);
+diff --git a/transport/include/hidl/HidlBinderSupport.h b/transport/include/hidl/HidlBinderSupport.h
+index f0981ff..b4135f4 100644
+--- a/transport/include/hidl/HidlBinderSupport.h
++++ b/transport/include/hidl/HidlBinderSupport.h
+@@ -222,6 +222,7 @@ sp<IType> fromBinder(const sp<IBinder>& binderIface) {
+     }
+ }
+ 
++bool doesSupportHostBinder();
+ void configureBinderRpcThreadpool(size_t maxThreads, bool callerWillJoin);
+ void joinBinderRpcThreadpool();
+ int setupBinderPolling();
+diff --git a/transport/include/hidl/ServiceManagement.h b/transport/include/hidl/ServiceManagement.h
+index 715f27e..57a9c21 100644
+--- a/transport/include/hidl/ServiceManagement.h
++++ b/transport/include/hidl/ServiceManagement.h
+@@ -78,6 +78,9 @@ bool isHidlSupported();
+ sp<::android::hidl::manager::V1_0::IServiceManager> defaultServiceManager();
+ sp<::android::hidl::manager::V1_1::IServiceManager> defaultServiceManager1_1();
+ sp<::android::hidl::manager::V1_2::IServiceManager> defaultServiceManager1_2();
++sp<::android::hidl::manager::V1_0::IServiceManager> defaultServiceManager(bool useHostHwBinder);
++sp<::android::hidl::manager::V1_1::IServiceManager> defaultServiceManager1_1(bool useHostHwBinder);
++sp<::android::hidl::manager::V1_2::IServiceManager> defaultServiceManager1_2(bool useHostHwBinder);
+ sp<::android::hidl::manager::V1_0::IServiceManager> getPassthroughServiceManager();
+ sp<::android::hidl::manager::V1_1::IServiceManager> getPassthroughServiceManager1_1();
+ 
