@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 12:41:57 +0100
+Subject: [PATCH] apexd: open the private sysfs without fsopen() on old kernels
+
+Same as in init: fsopen() needs Linux 5.2. On a 4.14 host apexd-bootstrap
+aborted, no APEX was mounted and nothing could be executed. Fall back to
+a mount that is detached again, and open it once: the loop devices are
+set up from several threads.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ apexd/apexd_loop.cpp | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/apexd/apexd_loop.cpp b/apexd/apexd_loop.cpp
+index eb5d588..285ec7b 100644
+--- a/apexd/apexd_loop.cpp
++++ b/apexd/apexd_loop.cpp
+@@ -76,6 +76,7 @@ namespace loop {
+ static constexpr const unsigned int kReadAheadKb = 128;
+ 
+ static int sysfs_mntfd = -1;
++static std::once_flag sysfs_once;
+ 
+ void LoopbackDeviceUniqueFd::MaybeCloseBad() {
+   if (device_fd.get() != -1) {
+@@ -90,6 +91,24 @@ static void OpenSysfsMount() {
+   int fsfd;
+ 
+   if ((fsfd = syscall(__NR_fsopen, "sysfs", FSOPEN_CLOEXEC)) == -1) {
++    if (errno == ENOSYS) {
++      // Kernels before 5.2: mount a read-write sysfs aside and keep only its fd
++      static const char* kLegacySysfs = "/dev/.apexd_sysfs";
++      if (mkdir(kLegacySysfs, 0700) == -1 && errno != EEXIST) {
++        PLOG(FATAL) << "Failed to create " << kLegacySysfs;
++      }
++      if (mount("sysfs", kLegacySysfs, "sysfs", 0, NULL) == -1) {
++        PLOG(FATAL) << "Failed to mount sysfs";
++      }
++      mount(NULL, kLegacySysfs, NULL, MS_REMOUNT, NULL);
++      sysfs_mntfd = open(kLegacySysfs, O_DIRECTORY | O_CLOEXEC);
++      umount2(kLegacySysfs, MNT_DETACH);
++      rmdir(kLegacySysfs);
++      if (sysfs_mntfd == -1) {
++        PLOG(FATAL) << "Failed to open sysfs";
++      }
++      return;
++    }
+     PLOG(FATAL) << "Failed to create sysfs mount context";
+   }
+ 
+@@ -128,7 +147,7 @@ Result<void> ConfigureScheduler(const std::string& device_path) {
+     return Error() << "Invalid argument " << device_path;
+   }
+ 
+-  if (sysfs_mntfd == -1) OpenSysfsMount();
++  std::call_once(sysfs_once, OpenSysfsMount);
+ 
+   const std::string device_name = Basename(device_path);
+ 
+@@ -333,7 +352,7 @@ Result<void> ConfigureQueueDepth(const std::string& loop_device_path,
+ Result<void> ConfigureReadAheadSysfs(const std::string& device_path) {
+   ATRACE_NAME("ConfigureReadAhead");
+   CHECK(StartsWith(device_path, "/dev/"));
+-  if (sysfs_mntfd == -1) OpenSysfsMount();
++  std::call_once(sysfs_once, OpenSysfsMount);
+   std::string device_name = Basename(device_path);
+ 
+   std::string sysfs_device =

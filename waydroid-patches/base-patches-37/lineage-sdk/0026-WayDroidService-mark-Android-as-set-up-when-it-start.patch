@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 13:27:49 +0100
+Subject: [PATCH] WayDroidService: mark Android as set up when it starts
+
+The Waydroid images ship no setup wizard, so nothing ever sets
+device_provisioned and user_setup_complete on fresh data. Settings then
+exits with "Device is not provisioned" and the home button and
+notification shade stay disabled.
+
+Set both flags from the platform service once the activity manager is
+ready, and again at boot completed in case the settings provider was not
+writable yet.
+
+Change-Id: I651664fa351e090edfb997fc04811f5bd0bcc983
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../lineageos/platform/internal/WayDroidService.java | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+index c753276..c9a70bd 100644
+--- a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
++++ b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+@@ -186,6 +186,18 @@ public class WayDroidService extends LineageSystemService {
+             registerWindowHalNotification();
+             registerWindowModeMonitor();
+         }
++        if (phase == PHASE_ACTIVITY_MANAGER_READY || phase == PHASE_BOOT_COMPLETED) {
++            // No setup wizard is installed: mark Android as set up.
++            final android.content.ContentResolver cr = mContext.getContentResolver();
++            if (Settings.Global.getInt(cr, Settings.Global.DEVICE_PROVISIONED, 0) == 0) {
++                Settings.Global.putInt(cr, Settings.Global.DEVICE_PROVISIONED, 1);
++                Log.i(TAG, "set device_provisioned in phase " + phase);
++            }
++            if (Settings.Secure.getInt(cr, Settings.Secure.USER_SETUP_COMPLETE, 0) == 0) {
++                Settings.Secure.putInt(cr, Settings.Secure.USER_SETUP_COMPLETE, 1);
++                Log.i(TAG, "set user_setup_complete in phase " + phase);
++            }
++        }
+         if (phase == PHASE_BOOT_COMPLETED) {
+             mNotificationManager = mContext.getSystemService(NotificationManager.class);
+ 

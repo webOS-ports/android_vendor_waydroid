@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 12:41:57 +0100
+Subject: [PATCH] init: regenerate uevents without fsopen() on old kernels
+
+The Waydroid change that mounts a private read-write sysfs for the
+uevent regeneration uses fsopen(), fsmount() and fspick(), which came
+with Linux 5.2. On a 4.14 host ueventd aborted and init gave up after
+four restarts. Mount sysfs on a directory that is removed again and
+keep the descriptor when fsopen() is not implemented.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ init/uevent_listener.cpp | 48 ++++++++++++++++++++++++++++------------
+ 1 file changed, 34 insertions(+), 14 deletions(-)
+
+diff --git a/init/uevent_listener.cpp b/init/uevent_listener.cpp
+index 89d222c..41d8e53 100644
+--- a/init/uevent_listener.cpp
++++ b/init/uevent_listener.cpp
+@@ -19,7 +19,9 @@
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <string.h>
++#include <errno.h>
+ #include <sys/mount.h>
++#include <sys/stat.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
+@@ -189,24 +191,42 @@ static const char* kRegenerationPaths[] = {"devices"};
+ void UeventListener::RegenerateUevents(const ListenerCallback& callback) const {
+     int fsfd, mntfd;
+ 
+-    if ((fsfd = syscall(__NR_fsopen, "sysfs", FSOPEN_CLOEXEC)) == -1) {
+-        PLOG(FATAL) << "Failed to create sysfs mount context";
+-    }
++    if ((fsfd = syscall(__NR_fsopen, "sysfs", FSOPEN_CLOEXEC)) == -1 && errno == ENOSYS) {
++        // Kernels before 5.2: mount a read-write sysfs aside and keep only its fd
++        static const char* kLegacySysfs = "/dev/.ueventd_sysfs";
++        if (mkdir(kLegacySysfs, 0700) == -1 && errno != EEXIST) {
++            PLOG(FATAL) << "Failed to create " << kLegacySysfs;
++        }
++        if (mount("sysfs", kLegacySysfs, "sysfs", 0, NULL) == -1) {
++            PLOG(FATAL) << "Failed to mount sysfs";
++        }
++        mount(NULL, kLegacySysfs, NULL, MS_REMOUNT, NULL);
++        mntfd = open(kLegacySysfs, O_DIRECTORY | O_CLOEXEC);
++        umount2(kLegacySysfs, MNT_DETACH);
++        rmdir(kLegacySysfs);
++        if (mntfd == -1) {
++            PLOG(FATAL) << "Failed to open sysfs";
++        }
++    } else {
++        if (fsfd == -1) {
++            PLOG(FATAL) << "Failed to create sysfs mount context";
++        }
+ 
+-    syscall(__NR_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0);
++        syscall(__NR_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0);
+ 
+-    if ((mntfd = syscall(__NR_fsmount, fsfd, FSMOUNT_CLOEXEC, 0)) == -1) {
+-        PLOG(FATAL) << "Failed to initialize sysfs mount";
+-    }
++        if ((mntfd = syscall(__NR_fsmount, fsfd, FSMOUNT_CLOEXEC, 0)) == -1) {
++            PLOG(FATAL) << "Failed to initialize sysfs mount";
++        }
+ 
+-    // Remount sysfs in read-write mode
+-    if (close(fsfd), (fsfd = syscall(__NR_fspick, mntfd, "", FSPICK_EMPTY_PATH)) == -1) {
+-        PLOG(FATAL) << "Failed to reconfigure sysfs mount";
+-    }
++        // Remount sysfs in read-write mode
++        if (close(fsfd), (fsfd = syscall(__NR_fspick, mntfd, "", FSPICK_EMPTY_PATH)) == -1) {
++            PLOG(FATAL) << "Failed to reconfigure sysfs mount";
++        }
+ 
+-    syscall(__NR_fsconfig, fsfd, FSCONFIG_SET_FLAG, "rw", NULL, 0);
+-    syscall(__NR_fsconfig, fsfd, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0);
+-    close(fsfd);
++        syscall(__NR_fsconfig, fsfd, FSCONFIG_SET_FLAG, "rw", NULL, 0);
++        syscall(__NR_fsconfig, fsfd, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0);
++        close(fsfd);
++    }
+ 
+     for (const auto path : kRegenerationPaths) {
+         std::unique_ptr<DIR, decltype(&closedir)> d(fdopendir(openat(mntfd, path, O_DIRECTORY | O_CLOEXEC)), closedir);

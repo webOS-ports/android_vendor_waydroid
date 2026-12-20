@@ -1,0 +1,446 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 12:41:58 +0100
+Subject: [PATCH] Run where the host kernel refuses or lacks eBPF
+
+Seen on a 4.14 Waydroid host with kernel.unprivileged_bpf_disabled=1,
+where every bpf() call of a process without CAP_SYS_ADMIN fails with
+EPERM, the JIT is not used and there are no ring buffers:
+
+- NetBpfLoad: a program that is not JITed is not an error, and one
+  object that fails to load no longer stops the others from loading.
+- BpfMap (Java): keep the entries in memory when the kernel map cannot
+  be opened, so NetworkStatsService, BpfNetMaps and Tethering start.
+  BpfBitmap does nothing without a map.
+- BpfMapRO (native): no abort when the map cannot be opened.
+- NetworkStatsFactory: no statistics instead of an IOException that
+  killed system_server from the battery stats thread.
+- LocalNetEventHandler, LoopbackEventHandler: no ring buffer object when
+  the map cannot be opened or the kernel is older than 5.8; BpfRingbuf
+  aborts otherwise.
+- BpfNetMapsUtils, BpfCoordinator: entries that an array map always has
+  can be missing in the in-memory map.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../tethering/BpfCoordinator.java             |  5 ++
+ bpf/headers/include/bpf/BpfMap.h              |  2 +
+ bpf/loader/NetBpfLoad.cpp                     | 21 ++---
+ .../src/android/net/BpfNetMapsUtils.java      |  7 +-
+ ...android_server_net_NetworkStatsFactory.cpp |  5 +-
+ .../libeventpolling/LocalNetEventHandler.cpp  |  5 ++
+ .../libeventpolling/LoopbackEventHandler.cpp  |  4 +
+ .../libeventpolling/LocalNetEventHandler.h    |  3 +-
+ .../connectivity/LocalNetEventListener.java   |  2 +-
+ .../android/net/module/util/BpfBitmap.java    |  3 +-
+ .../com/android/net/module/util/BpfMap.java   | 90 ++++++++++++++++---
+ 11 files changed, 117 insertions(+), 30 deletions(-)
+
+diff --git a/Tethering/src/com/android/networkstack/tethering/BpfCoordinator.java b/Tethering/src/com/android/networkstack/tethering/BpfCoordinator.java
+index 415c421..5241ff8 100644
+--- a/Tethering/src/com/android/networkstack/tethering/BpfCoordinator.java
++++ b/Tethering/src/com/android/networkstack/tethering/BpfCoordinator.java
+@@ -1854,6 +1854,11 @@ public class BpfCoordinator {
+             }
+ 
+             try {
++                // Waydroid: no entries when the host kernel refuses the map
++                if (map.getValue(TETHER_KERNEL_STATS_MAP_UBSAN_BUG_KEY) == null
++                        || map.getValue(TETHER_KERNEL_STATS_MAP_TOTAL_OBJS_LOAD_TIME_KEY) == null) {
++                    return;
++                }
+                 final long value = map.getValue(TETHER_KERNEL_STATS_MAP_UBSAN_BUG_KEY).val;
+                 if (value != TETHER_KERNEL_STATS_MAP_UBSAN_BUG_VALUE_OK) {
+                     mDeps.sendBpfUbsanKernelBugError();
+diff --git a/bpf/headers/include/bpf/BpfMap.h b/bpf/headers/include/bpf/BpfMap.h
+index 00a6e76..73cefb2 100644
+--- a/bpf/headers/include/bpf/BpfMap.h
++++ b/bpf/headers/include/bpf/BpfMap.h
+@@ -110,6 +110,8 @@ class BpfMapRO {
+ 
+   protected:
+     void abortOnMismatch(bool writable) const {
++        // Waydroid: a host kernel may refuse bpf() to this process; the map then stays unusable
++        if (!mMapFd.ok() && (errno == EPERM || errno == ENOENT)) return;
+         if (!mMapFd.ok()) Abort(errno, "mMapFd %d is not valid", mMapFd.get());
+         if (isAtLeastKernelVersion(4, 14)) {
+             int flags = bpfGetFdMapFlags(mMapFd);
+diff --git a/bpf/loader/NetBpfLoad.cpp b/bpf/loader/NetBpfLoad.cpp
+index 5d7a208..db7c3c2 100644
+--- a/bpf/loader/NetBpfLoad.cpp
++++ b/bpf/loader/NetBpfLoad.cpp
+@@ -1003,8 +1003,8 @@ static int validateProg(const borrowed_fd& fd, const char* const progPinLoc) {
+     if (!isUser) ALOGD("prog %s id %d len jit:%d xlat:%d", progPinLoc, progId, jitLen, xlatLen);
+ 
+     if (!jitLen && api_level_full >= NETBPFLOAD_25Q2_VER) {
+-        ALOGE("Kernel eBPF JIT failure for %s", progPinLoc);
+-        return -ENOTSUP;
++        // Not fatal: a Waydroid host kernel may run eBPF interpreted
++        ALOGW("Kernel eBPF JIT not used for %s", progPinLoc);
+     }
+     return 0;
+ }
+@@ -1353,17 +1353,18 @@ static bool loadAllObjects() {
+     // b/494690861: funcs may trigger Real-time Kernel Protection (RKP)
+     bool funcs = isAtLeast26Q2 && isAtLeastKernelVersion(6, 6, 118);
+ 
+-    if (!loadObject(BPFROOT "offload.o", /*libbpf*/false)) return false;
+-    if (!loadObject(BPFROOT "test.o")) return false;
+-    if (!loadObject(BPFROOT "clatd.o")) return false;
++    // Try them all: one object an old Waydroid host kernel refuses must not cost the others
++    bool ok = loadObject(BPFROOT "offload.o", /*libbpf*/false);
++    ok &= loadObject(BPFROOT "test.o");
++    ok &= loadObject(BPFROOT "clatd.o");
+     if (funcs) {
+-        if (!loadObject(BPFROOT "dscpPolicy@funcs.o")) return false;
+-        if (!loadObject(BPFROOT "netd@funcs.o")) return false;
++        ok &= loadObject(BPFROOT "dscpPolicy@funcs.o");
++        ok &= loadObject(BPFROOT "netd@funcs.o");
+     } else {
+-        if (!loadObject(BPFROOT "dscpPolicy.o")) return false;
+-        if (!loadObject(BPFROOT "netd.o")) return false;
++        ok &= loadObject(BPFROOT "dscpPolicy.o");
++        ok &= loadObject(BPFROOT "netd.o");
+     }
+-    return true;
++    return ok;
+ }
+ 
+ static bool createDir(const char* const dir) {
+diff --git a/framework/src/android/net/BpfNetMapsUtils.java b/framework/src/android/net/BpfNetMapsUtils.java
+index 1760fa7..4c8a45b 100644
+--- a/framework/src/android/net/BpfNetMapsUtils.java
++++ b/framework/src/android/net/BpfNetMapsUtils.java
+@@ -270,7 +270,9 @@ public class BpfNetMapsUtils {
+         final long uidRuleConfig;
+         final long uidMatch;
+         try {
+-            uidRuleConfig = configurationMap.getValue(UID_RULES_CONFIGURATION_KEY).val;
++            // Waydroid: no entry when the host kernel refuses the map
++            final Struct.U32 ruleConfig = configurationMap.getValue(UID_RULES_CONFIGURATION_KEY);
++            uidRuleConfig = (ruleConfig != null) ? ruleConfig.val : 0L;
+             final UidOwnerValue value = uidOwnerMap.getValue(new Struct.S32(uid));
+             uidMatch = (value != null) ? value.rule : 0L;
+         } catch (ErrnoException e) {
+@@ -366,7 +368,8 @@ public class BpfNetMapsUtils {
+         throwIfPreT("getDataSaverEnabled is not available on pre-T devices");
+ 
+         try {
+-            return dataSaverEnabledMap.getValue(DATA_SAVER_ENABLED_KEY).val == DATA_SAVER_ENABLED;
++            final U8 enabled = dataSaverEnabledMap.getValue(DATA_SAVER_ENABLED_KEY);
++            return enabled != null && enabled.val == DATA_SAVER_ENABLED;
+         } catch (ErrnoException e) {
+             throw new ServiceSpecificException(e.errno, "Unable to get data saver: "
+                     + Os.strerror(e.errno));
+diff --git a/service-t/jni/com_android_server_net_NetworkStatsFactory.cpp b/service-t/jni/com_android_server_net_NetworkStatsFactory.cpp
+index 5edd0f6..20c0c64 100644
+--- a/service-t/jni/com_android_server_net_NetworkStatsFactory.cpp
++++ b/service-t/jni/com_android_server_net_NetworkStatsFactory.cpp
+@@ -179,7 +179,8 @@ static int statsLinesToNetworkStats(JNIEnv* env, jclass clazz, jobject stats,
+ static int readNetworkStatsDetail(JNIEnv* env, jclass clazz, jobject stats) {
+     std::vector<stats_line> lines;
+ 
+-    if (parseBpfNetworkStatsDetail(&lines) < 0) return -1;
++    // Waydroid: no stats, not an error, when the host kernel refuses the maps
++    if (parseBpfNetworkStatsDetail(&lines) < 0) lines.clear();
+ 
+     return statsLinesToNetworkStats(env, clazz, stats, lines);
+ }
+@@ -187,7 +188,7 @@ static int readNetworkStatsDetail(JNIEnv* env, jclass clazz, jobject stats) {
+ static int readNetworkStatsDev(JNIEnv* env, jclass clazz, jobject stats) {
+     std::vector<stats_line> lines;
+ 
+-    if (parseBpfNetworkStatsDev(&lines) < 0) return -1;
++    if (parseBpfNetworkStatsDev(&lines) < 0) lines.clear();
+ 
+     return statsLinesToNetworkStats(env, clazz, stats, lines);
+ }
+diff --git a/service/native/libs/libeventpolling/LocalNetEventHandler.cpp b/service/native/libs/libeventpolling/LocalNetEventHandler.cpp
+index 59c2844..f8afc59 100644
+--- a/service/native/libs/libeventpolling/LocalNetEventHandler.cpp
++++ b/service/native/libs/libeventpolling/LocalNetEventHandler.cpp
+@@ -20,6 +20,7 @@
+ #include <memory>
+ #include <vector>
+ 
++#include <android-base/unique_fd.h>
+ #include <bpf/BpfRingbuf.h>
+ #include <bpf/BpfUtils.h>
+ #include <log/log.h>
+@@ -36,6 +37,9 @@ using bpf::RingbufEventPoller;
+ LocalNetEventHandler::LocalNetEventRingbuf *LocalNetEventHandler::GetRingbuf() {
+     static LocalNetEventRingbuf *const sRingbuf =
+         []() -> LocalNetEventRingbuf * {
++        // Waydroid: BpfRingbuf aborts when the host kernel has none or refuses it
++        base::unique_fd probe(bpf::mapRetrieveRO(LOCAL_NET_NOTE_OP_RINGBUF_PATH));
++        if (!probe.ok() || !bpf::isAtLeastKernelVersion(5, 8, 0)) return nullptr;
+         auto rb = std::make_unique<LocalNetEventRingbuf>(
+             LOCAL_NET_NOTE_OP_RINGBUF_PATH);
+         return rb.release();
+@@ -46,6 +50,7 @@ LocalNetEventHandler::LocalNetEventRingbuf *LocalNetEventHandler::GetRingbuf() {
+ // static
+ std::vector<uint32_t> LocalNetEventHandler::ConsumeAll() {
+     std::vector<uint32_t> uids_pids;
++    if (!GetRingbuf()) return {};
+     base::Result<int> ret =
+         GetRingbuf()->ConsumeAll([&](const LocalNetNoteOp &event) {
+             uids_pids.push_back(event.uid);
+diff --git a/service/native/libs/libeventpolling/LoopbackEventHandler.cpp b/service/native/libs/libeventpolling/LoopbackEventHandler.cpp
+index 942bbf6..1f04e38 100644
+--- a/service/native/libs/libeventpolling/LoopbackEventHandler.cpp
++++ b/service/native/libs/libeventpolling/LoopbackEventHandler.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <memory>
+ 
++#include <android-base/unique_fd.h>
+ #include <bpf/BpfRingbuf.h>
+ #include <bpf/BpfUtils.h>
+ #include <log/log.h>
+@@ -53,6 +54,9 @@ bpf::RingbufEventPoller<LoopbackAccessEvent> *
+ LoopbackEventHandler::GetPoller() {
+     static bpf::RingbufEventPoller<LoopbackAccessEvent> *const sPoller =
+         []() -> bpf::RingbufEventPoller<LoopbackAccessEvent> * {
++        // Waydroid: BpfRingbuf aborts when the host kernel has none or refuses it
++        base::unique_fd probe(bpf::mapRetrieveRO(LOOPBACK_ACCESS_RINGBUF_NETD_PATH));
++        if (!probe.ok() || !bpf::isAtLeastKernelVersion(5, 8, 0)) return nullptr;
+         auto rb = std::make_unique<BpfRingbuf<LoopbackAccessEvent>>(
+             LOOPBACK_ACCESS_RINGBUF_NETD_PATH);
+ 
+diff --git a/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h b/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h
+index ce46620..4a449c1 100644
+--- a/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h
++++ b/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h
+@@ -36,7 +36,8 @@ class LocalNetEventHandler {
+     // Returns a duplicate of the ring buffer file descriptor. This is needed so
+     // we can pass the file descriptor via jni for use in polling in java.
+     static android::base::unique_fd GetNewRingbufFd() {
+-        return GetRingbuf()->GetDuplicateFd();
++        LocalNetEventRingbuf *rb = GetRingbuf();
++        return rb ? rb->GetDuplicateFd() : android::base::unique_fd();
+     }
+ 
+     // Consumes all available events in the ring buffer. Returns a list of
+diff --git a/service/src/com/android/server/connectivity/LocalNetEventListener.java b/service/src/com/android/server/connectivity/LocalNetEventListener.java
+index e8d495c..9cd0718 100644
+--- a/service/src/com/android/server/connectivity/LocalNetEventListener.java
++++ b/service/src/com/android/server/connectivity/LocalNetEventListener.java
+@@ -98,7 +98,7 @@ public class LocalNetEventListener {
+         if (mStarted) {
+             return;
+         }
+-        if (mMetricsEnabled || mNoteOpsEnabled) {
++        if ((mMetricsEnabled || mNoteOpsEnabled) && mRingbufFd != null) {
+             mLooper.getQueue().addOnFileDescriptorEventListener(mRingbufFd,
+                     EVENT_INPUT | EVENT_ERROR, this::consumeEvents);
+         }
+diff --git a/staticlibs/device/com/android/net/module/util/BpfBitmap.java b/staticlibs/device/com/android/net/module/util/BpfBitmap.java
+index 8f45c65..bea6e85 100644
+--- a/staticlibs/device/com/android/net/module/util/BpfBitmap.java
++++ b/staticlibs/device/com/android/net/module/util/BpfBitmap.java
+@@ -63,7 +63,7 @@ public class BpfBitmap {
+      * @param index Position in bitmap.
+      */
+     public boolean get(int index) throws ErrnoException  {
+-        if (index < 0) return false;
++        if (index < 0 || mMapFd < 0) return false;
+ 
+         final int ret = nativeGet(mMapFd, index);
+         if (ret < 0) {
+@@ -80,6 +80,7 @@ public class BpfBitmap {
+      */
+     public void set(int index, boolean set) throws ErrnoException {
+         if (index < 0) throw new IllegalArgumentException("Index out of bounds.");
++        if (mMapFd < 0) return;
+ 
+         final int ret = nativeSet(mMapFd, index, set);
+         if (ret < 0) {
+diff --git a/staticlibs/device/com/android/net/module/util/BpfMap.java b/staticlibs/device/com/android/net/module/util/BpfMap.java
+index 5488706..00023f2 100644
+--- a/staticlibs/device/com/android/net/module/util/BpfMap.java
++++ b/staticlibs/device/com/android/net/module/util/BpfMap.java
+@@ -17,11 +17,14 @@ package com.android.net.module.util;
+ 
+ import static android.system.OsConstants.EBUSY;
+ import static android.system.OsConstants.EEXIST;
++import static android.system.OsConstants.EINVAL;
++import static android.system.OsConstants.EPERM;
+ import static android.system.OsConstants.ENOENT;
+ 
+ import android.os.Build;
+ import android.os.ParcelFileDescriptor;
+ import android.system.ErrnoException;
++import android.util.Log;
+ import android.util.Pair;
+ 
+ import androidx.annotation.NonNull;
+@@ -30,6 +33,8 @@ import androidx.annotation.RequiresApi;
+ 
+ import dalvik.annotation.optimization.FastNative;
+ 
++import java.nio.ByteBuffer;
++import java.util.LinkedHashMap;
+ import java.util.NoSuchElementException;
+ import java.util.Objects;
+ import java.util.concurrent.ConcurrentHashMap;
+@@ -72,7 +77,58 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+ 
+     // The following is (ab)used by BpfBitmap.java
+     /* package */ int getFd() {
+-        return mMapFd.getFd();
++        return mMapFd == null ? -1 : mMapFd.getFd();
++    }
++
++    // Waydroid: a host kernel may refuse bpf() to this process; keep the entries in memory then
++    private static final ConcurrentHashMap<String, LinkedHashMap<ByteBuffer, byte[]>> sFallback =
++            new ConcurrentHashMap<>();
++    private final LinkedHashMap<ByteBuffer, byte[]> mFallback;
++
++    private void writeEntry(byte[] key, byte[] value, int flags) throws ErrnoException {
++        if (mFallback == null) {
++            nativeWriteToMapEntry(mMapFd.getFd(), key, value, flags);
++            return;
++        }
++        synchronized (mFallback) {
++            final ByteBuffer k = ByteBuffer.wrap(key);
++            final boolean exists = mFallback.containsKey(k);
++            if (flags == BPF_NOEXIST && exists) throw new ErrnoException("writeEntry", EEXIST);
++            if (flags == BPF_EXIST && !exists) throw new ErrnoException("writeEntry", ENOENT);
++            mFallback.put(k, value);
++        }
++    }
++
++    private boolean deleteRaw(byte[] key) throws ErrnoException {
++        if (mFallback == null) return nativeDeleteMapEntry(mMapFd.getFd(), key);
++        synchronized (mFallback) {
++            return mFallback.remove(ByteBuffer.wrap(key)) != null;
++        }
++    }
++
++    private boolean findEntry(byte[] key, byte[] value) throws ErrnoException {
++        if (mFallback == null) return nativeFindMapEntry(mMapFd.getFd(), key, value);
++        synchronized (mFallback) {
++            final byte[] found = mFallback.get(ByteBuffer.wrap(key));
++            if (found == null) return false;
++            System.arraycopy(found, 0, value, 0, Math.min(found.length, value.length));
++            return true;
++        }
++    }
++
++    private boolean nextKey(byte[] key, byte[] next) throws ErrnoException {
++        if (mFallback == null) return nativeGetNextMapKey(mMapFd.getFd(), key, next);
++        synchronized (mFallback) {
++            boolean take = key == null || !mFallback.containsKey(ByteBuffer.wrap(key));
++            for (ByteBuffer k : mFallback.keySet()) {
++                if (take) {
++                    System.arraycopy(k.array(), 0, next, 0, Math.min(k.capacity(), next.length));
++                    return true;
++                }
++                take = k.equals(ByteBuffer.wrap(key));
++            }
++            return false;
++        }
+     }
+ 
+     private static ConcurrentHashMap<Pair<String, Integer>, ParcelFileDescriptor> sFdCache =
+@@ -124,7 +180,17 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+         mValueClass = value;
+         mKeySize = Struct.getSize(key);
+         mValueSize = Struct.getSize(value);
+-        mMapFd = cachedBpfFdGet(path, flag, mKeySize, mValueSize);
++        ParcelFileDescriptor fd = null;
++        LinkedHashMap<ByteBuffer, byte[]> fallback = null;
++        try {
++            fd = cachedBpfFdGet(path, flag, mKeySize, mValueSize);
++        } catch (ErrnoException e) {
++            if (e.errno != EPERM && e.errno != ENOENT && e.errno != EINVAL) throw e;
++            Log.w("BpfMap", "No kernel map for " + path + " (" + e.getMessage() + ")");
++            fallback = sFallback.computeIfAbsent(path, p -> new LinkedHashMap<>());
++        }
++        mMapFd = fd;
++        mFallback = fallback;
+     }
+ 
+     /**
+@@ -144,7 +210,7 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+      */
+     @Override
+     public void updateEntry(K key, V value) throws ErrnoException {
+-        nativeWriteToMapEntry(mMapFd.getFd(), key.writeToBytes(), value.writeToBytes(), BPF_ANY);
++        writeEntry(key.writeToBytes(), value.writeToBytes(), BPF_ANY);
+     }
+ 
+     /**
+@@ -155,7 +221,7 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+     public void insertEntry(K key, V value)
+             throws ErrnoException, IllegalStateException {
+         try {
+-            nativeWriteToMapEntry(mMapFd.getFd(), key.writeToBytes(), value.writeToBytes(),
++            writeEntry(key.writeToBytes(), value.writeToBytes(),
+                     BPF_NOEXIST);
+         } catch (ErrnoException e) {
+             if (e.errno == EEXIST) throw new IllegalStateException(key + " already exists");
+@@ -172,7 +238,7 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+     public void replaceEntry(K key, V value)
+             throws ErrnoException, NoSuchElementException {
+         try {
+-            nativeWriteToMapEntry(mMapFd.getFd(), key.writeToBytes(), value.writeToBytes(),
++            writeEntry(key.writeToBytes(), value.writeToBytes(),
+                     BPF_EXIST);
+         } catch (ErrnoException e) {
+             if (e.errno == ENOENT) throw new NoSuchElementException(key + " not found");
+@@ -191,14 +257,14 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+     public boolean insertOrReplaceEntry(K key, V value)
+             throws ErrnoException {
+         try {
+-            nativeWriteToMapEntry(mMapFd.getFd(), key.writeToBytes(), value.writeToBytes(),
++            writeEntry(key.writeToBytes(), value.writeToBytes(),
+                     BPF_NOEXIST);
+             return true;   /* insert succeeded */
+         } catch (ErrnoException e) {
+             if (e.errno != EEXIST) throw e;
+         }
+         try {
+-            nativeWriteToMapEntry(mMapFd.getFd(), key.writeToBytes(), value.writeToBytes(),
++            writeEntry(key.writeToBytes(), value.writeToBytes(),
+                     BPF_EXIST);
+             return false;   /* replace succeeded */
+         } catch (ErrnoException e) {
+@@ -216,15 +282,13 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+     /** Remove existing key from eBpf map. Return false if map was not modified. */
+     @Override
+     public boolean deleteEntry(K key) throws ErrnoException {
+-        return nativeDeleteMapEntry(mMapFd.getFd(), key.writeToBytes());
++        return deleteRaw(key.writeToBytes());
+     }
+ 
+     private K getNextKeyInternal(@Nullable K key) throws ErrnoException {
+         byte[] rawKey = new byte[mKeySize];
+ 
+-        if (!nativeGetNextMapKey(mMapFd.getFd(),
+-                                 key == null ? null : key.writeToBytes(),
+-                                 rawKey)) return null;
++        if (!nextKey(key == null ? null : key.writeToBytes(), rawKey)) return null;
+ 
+         return Struct.parse(mKeyClass, rawKey);
+     }
+@@ -253,7 +317,7 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+         Objects.requireNonNull(key);
+ 
+         byte[] rawValue = new byte[mValueSize];
+-        return nativeFindMapEntry(mMapFd.getFd(), key.writeToBytes(), rawValue);
++        return findEntry(key.writeToBytes(), rawValue);
+     }
+ 
+     /** Retrieve a value from the map. Return null if there is no such key. */
+@@ -262,7 +326,7 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+         Objects.requireNonNull(key);
+ 
+         byte[] rawValue = new byte[mValueSize];
+-        if (!nativeFindMapEntry(mMapFd.getFd(), key.writeToBytes(), rawValue)) return null;
++        if (!findEntry(key.writeToBytes(), rawValue)) return null;
+ 
+         return Struct.parse(mValueClass, rawValue);
+     }

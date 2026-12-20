@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 12:41:58 +0100
+Subject: [PATCH] bpfloader: do not panic when a critical program cannot be
+ loaded
+
+A Waydroid host kernel can be too old for BPF ring buffers (4.14 on the
+MindPhone). The panic made init shut Android down with
+reboot,bpfloader-failed. Log the error and go on.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ loader/bpfloader.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/loader/bpfloader.rs b/loader/bpfloader.rs
+index f23d882..ed9f20c 100644
+--- a/loader/bpfloader.rs
++++ b/loader/bpfloader.rs
+@@ -733,7 +733,8 @@ fn load_libbpf_progs() {
+     for file_desc in file_vec {
+         if let Err(e) = libbpf_worker(&file_desc) {
+             if file_desc.critical {
+-                panic!("Error when loading {0}: {e}", file_desc.filename);
++                // Not fatal: old host kernels lack BPF ring buffers
++                error!("Error when loading critical {0}: {e}", file_desc.filename);
+             } else {
+                 error!("Error when loading {0}: {e}", file_desc.filename);
+             }
