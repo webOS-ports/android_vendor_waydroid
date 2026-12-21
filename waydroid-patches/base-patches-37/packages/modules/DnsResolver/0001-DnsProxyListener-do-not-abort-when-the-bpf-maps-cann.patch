@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Mon, 21 Dec 2026 10:22:38 +0100
+Subject: [PATCH] DnsProxyListener: do not abort when the bpf maps cannot be
+ opened
+
+ADnsHelper_init opens the bpf maps of the network stack. In a Waydroid
+container on a host that denies bpf() to it (LuneOS sets
+kernel.unprivileged_bpf_disabled) or on a kernel without the maps, it
+fails, and netd aborted at every start, so Android had no DNS at all.
+Log it instead: without the maps no uid is taken for blocked, see
+ADnsHelper_isUidNetworkingBlocked.
+
+Change-Id: Iea0d5195ca389886593cc3972a30e3740e17fbd8
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ DnsProxyListener.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/DnsProxyListener.cpp b/DnsProxyListener.cpp
+index f55d2c5..1029444 100644
+--- a/DnsProxyListener.cpp
++++ b/DnsProxyListener.cpp
+@@ -717,7 +717,9 @@ DnsProxyListener::DnsProxyListener() : FrameworkListener(SOCKET_NAME) {
+     mGetDnsNetIdCommand = std::make_unique<GetDnsNetIdCommand>();
+     registerCmd(mGetDnsNetIdCommand.get());
+ 
+-    if (ADnsHelper_init()) abort();
++    // Without the bpf maps (a kernel or a host that denies them) no uid is
++    // taken for blocked; see ADnsHelper_isUidNetworkingBlocked.
++    if (ADnsHelper_init()) LOG(ERROR) << "ADnsHelper_init failed, uids are not checked for blocking";
+ }
+ 
+ void DnsProxyListener::Handler::spawn() {
