@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 24 Dec 2026 10:48:42 +0100
+Subject: [PATCH] locksettings: the host's passcode stands in for Android's
+ credential
+
+On Waydroid under LuneOS the device lock is the host's. The host keeps a
+random stand-in credential in Android so that apps and device policies
+see a secured device, and the user never learns it.
+
+When Android asks for the credential (Settings, an MDM app), what the
+user enters is now handed to the host's waydroidhardware service
+(transaction 1000, user 0 only). The host checks it against the LuneOS
+passcode and answers with the stand-in, which Android then verifies as
+usual; a wrong one comes back with the host's lockout. Without the
+host, or for a credential the host does not manage, nothing changes.
+
+Only the host changes the credential it manages: setLockCredential
+refuses other callers. The host's own lock_settings commands run as
+root; they use the stand-in directly and never ask the host, and a set
+without --old uses the synthetic password saved for the host unlock, so
+the host need not know the credential there was. The shell's set and
+clear commands now report a refused change instead of printing success.
+
+Change-Id: I2acdd84ab3097d85283e31eb9da7577ee9015f7a
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../locksettings/LockSettingsService.java     | 179 +++++++++++++++++-
+ .../LockSettingsShellCommand.java             |  32 +++-
+ 2 files changed, 204 insertions(+), 7 deletions(-)
+
+diff --git a/services/core/java/com/android/server/locksettings/LockSettingsService.java b/services/core/java/com/android/server/locksettings/LockSettingsService.java
+index 54a32271a..217777a4a 100644
+--- a/services/core/java/com/android/server/locksettings/LockSettingsService.java
++++ b/services/core/java/com/android/server/locksettings/LockSettingsService.java
+@@ -32,7 +32,9 @@ import static android.os.UserHandle.USER_SYSTEM;
+ import static android.security.Flags.secureLockdown;
+ 
+ import static com.android.internal.widget.LockPatternUtils.CREDENTIAL_TYPE_NONE;
++import static com.android.internal.widget.LockPatternUtils.CREDENTIAL_TYPE_PASSWORD;
+ import static com.android.internal.widget.LockPatternUtils.CREDENTIAL_TYPE_PASSWORD_OR_PIN;
++import static com.android.internal.widget.LockPatternUtils.CREDENTIAL_TYPE_PATTERN;
+ import static com.android.internal.widget.LockPatternUtils.CREDENTIAL_TYPE_PIN;
+ import static com.android.internal.widget.LockPatternUtils.CREDENTIAL_TYPE_UNKNOWN;
+ import static com.android.internal.widget.LockPatternUtils.CURRENT_LSKF_BASED_PROTECTOR_ID_KEY;
+@@ -100,6 +102,7 @@ import android.os.IBinder;
+ import android.os.IProgressListener;
+ import android.os.ParcelDuration;
+ import android.os.Process;
++import android.os.Parcel;
+ import android.os.RemoteException;
+ import android.os.ResultReceiver;
+ import android.os.ServiceManager;
+@@ -2083,10 +2086,21 @@ public class LockSettingsService extends ILockSettings.Stub {
+         }
+ 
+         final long identity = Binder.clearCallingIdentity();
++        HostAnswer host = null;
+         try {
+             credential.validateBasicRequirements();
+ 
+             enforceFrpNotActive();
++            final boolean hostCaller = isHostCaller();
++            host = hostCaller ? null : askHost(savedCredential, userId);
++            if (host != null) {
++                if (host.status == HOST_MATCHED) {
++                    // The host's passcode stands in for this credential; change it there.
++                    Slogf.w(TAG, "Not changing the credential of user %d: the host manages it",
++                            userId);
++                }
++                return false;
++            }
+             // When changing credential for profiles with unified challenge, some callers
+             // will pass in empty credential while others will pass in the credential of
+             // the parent user. setLockCredentialInternal() handles the formal case (empty
+@@ -2108,8 +2122,9 @@ public class LockSettingsService extends ILockSettings.Stub {
+                 savedCredential = LockscreenCredential.createNone();
+             }
+             synchronized (mSeparateChallengeLock) {
+-                if (!setLockCredentialInternal(credential, savedCredential,
+-                        userId, /* isLockTiedToParent= */ false)) {
++                if (!(hostCaller && setLockCredentialWithHostSp(credential, userId))
++                        && !setLockCredentialInternal(credential, savedCredential,
++                                userId, /* isLockTiedToParent= */ false)) {
+                     return false;
+                 }
+                 setSeparateProfileChallengeEnabledLocked(userId, true, /* unused */ null);
+@@ -2124,6 +2139,9 @@ public class LockSettingsService extends ILockSettings.Stub {
+             return true;
+         } finally {
+             Binder.restoreCallingIdentity(identity);
++            if (host != null) {
++                host.close();
++            }
+             LockscreenCredential.zeroizeIfFromParcel(credential);
+             LockscreenCredential.zeroizeIfFromParcel(savedCredential);
+         }
+@@ -2634,6 +2652,31 @@ public class LockSettingsService extends ILockSettings.Stub {
+     private VerifyCredentialResponse doVerifyCredential(LockscreenCredential credential,
+             int userId, ICheckCredentialProgressCallback progressCallback,
+             @LockPatternUtils.VerifyFlag int flags) {
++        // The host's own commands use its stand-in; a prompt's entry goes to the host.
++        final HostAnswer host = isHostCaller() ? null : askHost(credential, userId);
++        if (host == null) {
++            return doVerifyCredentialInternal(credential, userId, progressCallback, flags);
++        }
++        try {
++            switch (host.status) {
++                case HOST_MATCHED:
++                    return doVerifyCredentialInternal(host.credential, userId, progressCallback,
++                            flags);
++                case HOST_WRONG:
++                    return host.timeoutMs > 0
++                            ? VerifyCredentialResponse.fromTimeout((int) host.timeoutMs)
++                            : VerifyCredentialResponse.fromError();
++                default:
++                    return VerifyCredentialResponse.fromError();
++            }
++        } finally {
++            host.close();
++        }
++    }
++
++    private VerifyCredentialResponse doVerifyCredentialInternal(LockscreenCredential credential,
++            int userId, ICheckCredentialProgressCallback progressCallback,
++            @LockPatternUtils.VerifyFlag int flags) {
+         if (credential == null || credential.isNone()) {
+             throw new IllegalArgumentException("Credential can't be null or empty");
+         }
+@@ -3018,12 +3061,14 @@ public class LockSettingsService extends ILockSettings.Stub {
+ 
+         // The original identity is an opaque integer.
+         final long origId = Binder.clearCallingIdentity();
++        sHostShellCommand.set(callingUid == Process.ROOT_UID);
+         try {
+             final LockSettingsShellCommand command =
+                     new LockSettingsShellCommand(new LockPatternUtils(mContext), mContext,
+                             callingPid, callingUid);
+             command.exec(this, in, out, err, args, callback, resultReceiver);
+         } finally {
++            sHostShellCommand.remove();
+             Binder.restoreCallingIdentity(origId);
+         }
+     }
+@@ -3477,6 +3522,136 @@ public class LockSettingsService extends ILockSettings.Stub {
+         return sp;
+     }
+ 
++    // Waydroid: the user's credential is the host's (LuneOS) passcode. The host keeps a
++    // random stand-in for Android's own credential and hands it over for a right passcode.
++    private static final String HOST_HARDWARE_SERVICE = "waydroidhardware";
++    private static final String HOST_HARDWARE_DESCRIPTOR = "lineageos.waydroid.IHardware";
++    private static final int TRANSACTION_verifyHostCredential = 1000;
++    private static final int HOST_PASS = 0;
++    private static final int HOST_MATCHED = 1;
++    private static final int HOST_WRONG = 2;
++    private static final int HOST_NOT_LOCKED = 3;
++
++    private static final class HostAnswer implements AutoCloseable {
++        final int status;
++        final @Nullable LockscreenCredential credential;
++        final long timeoutMs;
++
++        HostAnswer(int status, @Nullable LockscreenCredential credential, long timeoutMs) {
++            this.status = status;
++            this.credential = credential;
++            this.timeoutMs = timeoutMs;
++        }
++
++        @Override
++        public void close() {
++            if (credential != null) {
++                credential.zeroize();
++            }
++        }
++    }
++
++    /** The host's own lock_settings commands run as root in the container. */
++    private static final ThreadLocal<Boolean> sHostShellCommand =
++            ThreadLocal.withInitial(() -> false);
++
++    private static boolean isHostCaller() {
++        return sHostShellCommand.get();
++    }
++
++    /** Sets the host's credential with the saved SP: the host need not know the old one. */
++    private boolean setLockCredentialWithHostSp(LockscreenCredential credential, int userId) {
++        synchronized (mSpManager) {
++            final SyntheticPassword sp = loadHostUnlockSp(userId);
++            if (sp == null) {
++                return false;
++            }
++            onSyntheticPasswordUnlocked(userId, sp);
++            setLockCredentialWithSpLocked(credential, sp, userId);
++            sendCredentialsOnChangeIfRequired(credential, userId, /* isLockTiedToParent= */ false);
++            return true;
++        }
++    }
++
++    /**
++     * Asks the host about a credential entered for the user. Null when the host does not
++     * manage it (no host, another user, a credential set inside Android): verify as usual.
++     */
++    private @Nullable HostAnswer askHost(@Nullable LockscreenCredential entered, int userId) {
++        if (userId != UserHandle.USER_SYSTEM || entered == null || entered.isNone()
++                || !isHostUnlockEnabled()) {
++            return null;
++        }
++        final IBinder hardware = ServiceManager.checkService(HOST_HARDWARE_SERVICE);
++        if (hardware == null) {
++            return null;
++        }
++        final int storedType = getCredentialTypeInternal(userId);
++        final Parcel data = Parcel.obtain();
++        final Parcel reply = Parcel.obtain();
++        final long identity = Binder.clearCallingIdentity();
++        try {
++            data.writeInterfaceToken(HOST_HARDWARE_DESCRIPTOR);
++            data.writeInt(userId);
++            data.writeInt(entered.getType());
++            data.writeString(new String(entered.getCredential(),
++                    java.nio.charset.StandardCharsets.UTF_8));
++            if (!hardware.transact(TRANSACTION_verifyHostCredential, data, reply, 0)) {
++                return null;
++            }
++            reply.readException();
++            final int status = reply.readInt();
++            final String answer = reply.readString();
++            final byte[] secret = answer == null ? null
++                    : answer.getBytes(java.nio.charset.StandardCharsets.UTF_8);
++            final long timeoutMs = reply.readInt() * 1000L;
++            switch (status) {
++                case HOST_MATCHED: {
++                    final LockscreenCredential credential = hostCredential(secret, storedType);
++                    return credential == null ? new HostAnswer(HOST_WRONG, null, 0)
++                            : new HostAnswer(HOST_MATCHED, credential, 0);
++                }
++                case HOST_WRONG:
++                case HOST_NOT_LOCKED:
++                    return new HostAnswer(status, null, timeoutMs);
++                default:
++                    return null;
++            }
++        } catch (RemoteException | RuntimeException e) {
++            Slogf.w(TAG, "Could not ask the host about a credential: %s", e);
++            return null;
++        } finally {
++            Binder.restoreCallingIdentity(identity);
++            data.recycle();
++            reply.recycle();
++        }
++    }
++
++    private static @Nullable LockscreenCredential hostCredential(@Nullable byte[] secret,
++            int type) {
++        if (secret == null || secret.length == 0) {
++            return null;
++        }
++        try {
++            final String text = new String(secret, java.nio.charset.StandardCharsets.UTF_8);
++            switch (type) {
++                case CREDENTIAL_TYPE_PIN:
++                    return LockscreenCredential.createPin(text);
++                case CREDENTIAL_TYPE_PASSWORD:
++                    return LockscreenCredential.createPassword(text);
++                case CREDENTIAL_TYPE_PATTERN:
++                    return LockscreenCredential.createPattern(
++                            LockPatternUtils.byteArrayToPattern(secret,
++                                    LockPatternUtils.PATTERN_SIZE_DEFAULT),
++                            LockPatternUtils.PATTERN_SIZE_DEFAULT);
++                default:
++                    return null;
++            }
++        } finally {
++            ArrayUtils.zeroize(secret);
++        }
++    }
++
+     private void setDeviceUnlockedForUser(int userId) {
+         final TrustManager trustManager = mContext.getSystemService(TrustManager.class);
+         trustManager.setDeviceLockedForUser(userId, false);
+diff --git a/services/core/java/com/android/server/locksettings/LockSettingsShellCommand.java b/services/core/java/com/android/server/locksettings/LockSettingsShellCommand.java
+index 3cb658282..0d9486866 100644
+--- a/services/core/java/com/android/server/locksettings/LockSettingsShellCommand.java
++++ b/services/core/java/com/android/server/locksettings/LockSettingsShellCommand.java
+@@ -21,6 +21,7 @@ import static com.android.internal.widget.LockPatternUtils.StrongAuthTracker.STR
+ import android.app.ActivityManager;
+ import android.app.admin.PasswordMetrics;
+ import android.content.Context;
++import android.os.Process;
+ import android.os.ShellCommand;
+ import android.os.SystemProperties;
+ import android.os.UserHandle;
+@@ -113,7 +114,12 @@ class LockSettingsShellCommand extends ShellCommand {
+                     runSetDisabled();
+                     return 0;
+             }
+-            if (!checkCredential()) {
++            // Waydroid: the host sets the credential it manages with the saved synthetic
++            // password, so it need not know the one there was.
++            final boolean hostTakeover = mCallingUid == Process.ROOT_UID && mOld.isEmpty()
++                    && (COMMAND_SET_PIN.equals(cmd) || COMMAND_SET_PASSWORD.equals(cmd)
++                            || COMMAND_SET_PATTERN.equals(cmd));
++            if (!hostTakeover && !checkCredential()) {
+                 return -1;
+             }
+             boolean success = true;
+@@ -246,7 +252,9 @@ class LockSettingsShellCommand extends ShellCommand {
+         if (!isNewCredentialSufficient(pattern)) {
+             return false;
+         }
+-        mLockPatternUtils.setLockCredential(pattern, getOldCredential(), mCurrentUserId);
++        if (!setLockCredential(pattern)) {
++            return false;
++        }
+         getOutPrintWriter().println("Pattern set to '" + mNew + "'");
+         return true;
+     }
+@@ -256,7 +264,9 @@ class LockSettingsShellCommand extends ShellCommand {
+         if (!isNewCredentialSufficient(password)) {
+             return false;
+         }
+-        mLockPatternUtils.setLockCredential(password, getOldCredential(), mCurrentUserId);
++        if (!setLockCredential(password)) {
++            return false;
++        }
+         getOutPrintWriter().println("Password set to '" + mNew + "'");
+         return true;
+     }
+@@ -266,7 +276,9 @@ class LockSettingsShellCommand extends ShellCommand {
+         if (!isNewCredentialSufficient(pin)) {
+             return false;
+         }
+-        mLockPatternUtils.setLockCredential(pin, getOldCredential(), mCurrentUserId);
++        if (!setLockCredential(pin)) {
++            return false;
++        }
+         getOutPrintWriter().println("Pin set to '" + mNew + "'");
+         return true;
+     }
+@@ -305,11 +317,21 @@ class LockSettingsShellCommand extends ShellCommand {
+         if (!isNewCredentialSufficient(none)) {
+             return false;
+         }
+-        mLockPatternUtils.setLockCredential(none, getOldCredential(), mCurrentUserId);
++        if (!setLockCredential(none)) {
++            return false;
++        }
+         getOutPrintWriter().println("Lock credential cleared");
+         return true;
+     }
+ 
++    private boolean setLockCredential(LockscreenCredential credential) {
++        if (!mLockPatternUtils.setLockCredential(credential, getOldCredential(), mCurrentUserId)) {
++            getOutPrintWriter().println("Lock credential not changed");
++            return false;
++        }
++        return true;
++    }
++
+     private boolean isNewCredentialSufficient(LockscreenCredential credential) {
+         final PasswordMetrics requiredMetrics =
+                 mLockPatternUtils.getRequestedPasswordMetrics(mCurrentUserId);
+-- 
+2.53.0
+
