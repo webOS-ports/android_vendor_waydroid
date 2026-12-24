@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 24 Dec 2026 17:43:14 +0100
+Subject: [PATCH] Run where the host kernel has no bpf() at all
+
+A 3.x Waydroid host kernel has no bpf system call, so opening a map
+fails with ENOSYS rather than the EPERM of a 4.14 kernel that refuses
+it. Keep the entries in memory then too (BpfMap) and do not abort
+(BpfMapRO). NetBpfLoad and the platform loader already go on when
+loading fails.
+
+Change-Id: I0d905c4dbd4e4de8a36849d0fdb05a9f1c8e655f
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bpf/headers/include/bpf/BpfMap.h                          | 4 ++--
+ staticlibs/device/com/android/net/module/util/BpfMap.java | 4 +++-
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/bpf/headers/include/bpf/BpfMap.h b/bpf/headers/include/bpf/BpfMap.h
+index 73cefb2..dbf3468 100644
+--- a/bpf/headers/include/bpf/BpfMap.h
++++ b/bpf/headers/include/bpf/BpfMap.h
+@@ -110,8 +110,8 @@ class BpfMapRO {
+ 
+   protected:
+     void abortOnMismatch(bool writable) const {
+-        // Waydroid: a host kernel may refuse bpf() to this process; the map then stays unusable
+-        if (!mMapFd.ok() && (errno == EPERM || errno == ENOENT)) return;
++        // Waydroid: a host kernel may refuse or lack bpf(); the map then stays unusable
++        if (!mMapFd.ok() && (errno == EPERM || errno == ENOENT || errno == ENOSYS)) return;
+         if (!mMapFd.ok()) Abort(errno, "mMapFd %d is not valid", mMapFd.get());
+         if (isAtLeastKernelVersion(4, 14)) {
+             int flags = bpfGetFdMapFlags(mMapFd);
+diff --git a/staticlibs/device/com/android/net/module/util/BpfMap.java b/staticlibs/device/com/android/net/module/util/BpfMap.java
+index 00023f2..a3afd77 100644
+--- a/staticlibs/device/com/android/net/module/util/BpfMap.java
++++ b/staticlibs/device/com/android/net/module/util/BpfMap.java
+@@ -20,6 +20,7 @@ import static android.system.OsConstants.EEXIST;
+ import static android.system.OsConstants.EINVAL;
+ import static android.system.OsConstants.EPERM;
+ import static android.system.OsConstants.ENOENT;
++import static android.system.OsConstants.ENOSYS;
+ 
+ import android.os.Build;
+ import android.os.ParcelFileDescriptor;
+@@ -185,7 +186,8 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+         try {
+             fd = cachedBpfFdGet(path, flag, mKeySize, mValueSize);
+         } catch (ErrnoException e) {
+-            if (e.errno != EPERM && e.errno != ENOENT && e.errno != EINVAL) throw e;
++            if (e.errno != EPERM && e.errno != ENOENT && e.errno != EINVAL
++                    && e.errno != ENOSYS) throw e;
+             Log.w("BpfMap", "No kernel map for " + path + " (" + e.getMessage() + ")");
+             fallback = sFallback.computeIfAbsent(path, p -> new LinkedHashMap<>());
+         }
+-- 
+2.53.0
+
