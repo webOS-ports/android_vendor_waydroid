@@ -16,10 +16,6 @@
         <priority>true</priority>
     </hal>
     <hal>
-        <name>android.hardware.gnss</name>
-        <priority>true</priority>
-    </hal>
-    <hal>
         <name>android.hardware.graphics.allocator</name>
         <priority>true</priority>
     </hal>
