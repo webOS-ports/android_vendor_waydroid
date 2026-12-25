@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Fri, 25 Dec 2026 08:06:06 +0100
+Subject: [PATCH] bpfloader: do not panic when /sys/fs/bpf/vendor cannot be
+ created
+
+Kernels without bpf() (3.4, 3.18) have no /sys/fs/bpf, so the mkdir
+fails with ENOENT and the panic makes init reboot with
+bpfloader-failed. Log it and go on to the legacy vendor loader, which
+sets bpf.progs_loaded either way.
+
+Change-Id: I36b9ef4a76b78ab833898f51c2d3372b37b93ab2
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ loader/bpfloader.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/loader/bpfloader.rs b/loader/bpfloader.rs
+index ed9f20c..5e12270 100644
+--- a/loader/bpfloader.rs
++++ b/loader/bpfloader.rs
+@@ -763,7 +763,7 @@ fn main() {
+     info!("Loading legacy BPF progs");
+ 
+     if let Err(e) = create_dir(Path::new("/sys/fs/bpf/vendor")) {
+-        panic!("Error during mkdir /sys/fs/bpf/vendor: {e}");
++        error!("Error during mkdir /sys/fs/bpf/vendor: {e}");
+     };
+ 
+     // SAFETY: Linking in the existing legacy vendor bpfloader functionality.
+-- 
+2.53.0
+
