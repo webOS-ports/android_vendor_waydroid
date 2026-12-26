@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 26 Dec 2026 16:57:43 +0100
+Subject: [PATCH] hwui: parcel bitmaps through ashmem where memfd is missing
+
+writeBlob() needs memfd_create() (3.17) and F_SEAL_FUTURE_WRITE (5.1).
+On older Waydroid host kernels every bitmap too large to send inline
+failed to parcel: memfd_create() returns ENOSYS, F_ADD_SEALS EINVAL.
+Fall back to an ashmem region in those two cases, made read-only with
+ashmem_set_prot_region() when the bitmap is immutable. The reader only
+maps the fd, so it takes either.
+
+Change-Id: I1ddbd3c4346944d8438400ba5c5b9cd55c8d786f
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/hwui/jni/Bitmap.cpp | 43 +++++++++++++++++++++++++++++++---------
+ 1 file changed, 34 insertions(+), 9 deletions(-)
+
+diff --git a/libs/hwui/jni/Bitmap.cpp b/libs/hwui/jni/Bitmap.cpp
+index e01c42fad..9ae5dd7b2 100644
+--- a/libs/hwui/jni/Bitmap.cpp
++++ b/libs/hwui/jni/Bitmap.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <android-base/unique_fd.h>
+ #include <com_android_graphics_hwui_flags.h>
++#include <cutils/ashmem.h>
+ #include <fcntl.h>
+ #include <hwui/Bitmap.h>
+ #include <hwui/Paint.h>
+@@ -782,6 +783,24 @@ static binder_status_t writeBlobFromFd(AParcel* parcel, int32_t size, int fd) {
+     return STATUS_OK;
+ }
+ 
++// For kernels without memfd (before 3.17) or without F_SEAL_FUTURE_WRITE (before 5.1).
++static int createAshmemBlob(const char* name, const void* data, size_t size, bool immutable) {
++    base::unique_fd fd(ashmem_create_region(name, size));
++    if (fd.get() < 0) {
++        return -1;
++    }
++    void* addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
++    if (addr == MAP_FAILED) {
++        return -1;
++    }
++    memcpy(addr, data, size);
++    munmap(addr, size);
++    if (immutable && ashmem_set_prot_region(fd.get(), PROT_READ) < 0) {
++        return -1;
++    }
++    return fd.release();
++}
++
+ static binder_status_t writeBlob(AParcel* parcel, uint64_t bitmapId, const SkBitmap& bitmap,
+                                  bool immutable) {
+     const size_t size = bitmap.computeByteSize();
+@@ -798,16 +817,16 @@ static binder_status_t writeBlob(AParcel* parcel, uint64_t bitmapId, const SkBit
+         base::unique_fd fd;
+ 
+         fd.reset(syscall(__NR_memfd_create, ashmemId.c_str(), MFD_CLOEXEC | MFD_ALLOW_SEALING));
+-        if (fd.get() < 0) {
++        if (fd.get() < 0 && errno == ENOSYS) {
++            fd.reset(createAshmemBlob(ashmemId.c_str(), data, size, immutable));
++            if (fd.get() < 0) {
++                return STATUS_NO_MEMORY;
++            }
++        } else if (fd.get() < 0) {
+             return STATUS_NO_MEMORY;
+-        }
+-
+-        ssize_t written = write(fd.get(), data, size);
+-        if (written != size) {
++        } else if (ssize_t written = write(fd.get(), data, size); written != size) {
+             return STATUS_NO_MEMORY;
+-        }
+-
+-        if (fcntl(fd, F_ADD_SEALS,
++        } else if (fcntl(fd, F_ADD_SEALS,
+                     // Disallow growing / shrinking.
+                     F_SEAL_GROW | F_SEAL_SHRINK
+                     // If immutable, disallow writing.
+@@ -817,7 +836,13 @@ static binder_status_t writeBlob(AParcel* parcel, uint64_t bitmapId, const SkBit
+                     // functionally equivalent.
+                     // See: b/409846908#comment39
+                     | (immutable ? F_SEAL_FUTURE_WRITE : 0))) {
+-            return STATUS_UNKNOWN_ERROR;
++            if (errno != EINVAL) {
++                return STATUS_UNKNOWN_ERROR;
++            }
++            fd.reset(createAshmemBlob(ashmemId.c_str(), data, size, immutable));
++            if (fd.get() < 0) {
++                return STATUS_NO_MEMORY;
++            }
+         }
+ 
+         // Workaround b/149851140 in AParcel_writeParcelFileDescriptor
+-- 
+2.53.0
+
