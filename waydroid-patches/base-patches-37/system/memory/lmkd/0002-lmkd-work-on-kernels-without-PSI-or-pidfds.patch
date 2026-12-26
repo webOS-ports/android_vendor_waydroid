@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 26 Dec 2026 09:48:06 +0100
+Subject: [PATCH] lmkd: work on kernels without PSI or pidfds
+
+On host kernels older than 5.3 (Waydroid on 3.x, 4.9 and 4.14 phones)
+lmkd never killed anything:
+
+- Without PSI it had no pressure events at all. A 1 s timerfd now runs
+  the PSI kill strategy instead (ro.lmk.fallback_poll_ms), polling fast
+  only right after a kill.
+- Kernels before 4.8 have no per-node stats section in /proc/zoneinfo and
+  per-zone pgscan_*/pgrefill_* counters in /proc/vmstat; both parsers
+  failed or read zeros. They now add up the per-zone values.
+- Without pidfd_open every LMK_PROCPRIO registration was refused, so the
+  kill list stayed empty. Processes are now registered without a pidfd
+  and killed by pid; kill_timeout_ms ends the wait.
+- ro.lmk.use_inkernel_interface=false keeps lmkd off the host's in-kernel
+  lowmemorykiller, which rarely fires with zram.
+- PSI files are not read while polling, which logged an error each second.
+
+Change-Id: I35940b1d884153e96ebb997e208553d2d596d30d
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lmkd.cpp   | 179 +++++++++++++++++++++++++++++++++++++++++++++++++----
+ reaper.cpp |   2 +
+ 2 files changed, 170 insertions(+), 11 deletions(-)
+
+diff --git a/lmkd.cpp b/lmkd.cpp
+index 3e0d3a5..f7e2636 100644
+--- a/lmkd.cpp
++++ b/lmkd.cpp
+@@ -32,6 +32,7 @@
+ #include <sys/socket.h>
+ #include <sys/syscall.h>
+ #include <sys/sysinfo.h>
++#include <sys/timerfd.h>
+ #include <time.h>
+ #include <unistd.h>
+ 
+@@ -194,9 +195,13 @@ static struct timespec kswapd_start_tm;
+ static int level_oomadj[VMPRESS_LEVEL_COUNT];
+ static int mpevfd[VMPRESS_LEVEL_COUNT] = { -1, -1, -1 };
+ static int last_kill_pid_or_fd = -1;
++/* Kernels before 5.3 have no pidfd_open; then last_kill_pid_or_fd holds a pid, not an fd */
++static bool pidfd_supported = true;
+ static struct timespec last_kill_tm;
+ enum vmpressure_level prev_level = VMPRESS_LEVEL_LOW;
+ static bool monitors_initialized;
++/* Timer that replaces PSI events where the kernel has no PSI; -1 when PSI is used */
++static int fallback_timer_fd = -1;
+ static bool boot_completed_handled = false;
+ static bool mem_event_update_zoneinfo_supported;
+ 
+@@ -1203,10 +1208,16 @@ static void register_oom_adj_proc(const struct lmk_procprio& proc, struct ucred*
+ 
+     procp = pid_lookup(proc.pid);
+     if (!procp) {
+-        int pidfd = TEMP_FAILURE_RETRY(pidfd_open(proc.pid, 0));
+-        if (pidfd < 0) {
+-            ALOGE("pidfd_open for pid %d failed; errno=%d", proc.pid, errno);
+-            return;
++        int pidfd = -1;
++        if (pidfd_supported) {
++            pidfd = TEMP_FAILURE_RETRY(pidfd_open(proc.pid, 0));
++            if (pidfd < 0 && errno == ENOSYS) {
++                ALOGI("No pidfd_open in this kernel; killing by pid");
++                pidfd_supported = false;
++            } else if (pidfd < 0) {
++                ALOGE("pidfd_open for pid %d failed; errno=%d", proc.pid, errno);
++                return;
++            }
+         }
+ 
+         procp = new (std::nothrow) struct proc();
+@@ -1766,7 +1777,9 @@ static void zoneinfo_parse_protection(char *buf, struct zoneinfo_zone *zone) {
+     zone->max_protection = max;
+ }
+ 
+-static int zoneinfo_parse_zone(char **buf, struct zoneinfo_zone *zone) {
++/* node_stats: kernels before 4.8 list the per-node fields in each zone; add them up there */
++static int zoneinfo_parse_zone(char **buf, struct zoneinfo_zone *zone,
++                               struct zoneinfo_node *node_stats) {
+     for (char *line = strtok_r(NULL, "\n", buf); line;
+          line = strtok_r(NULL, "\n", buf)) {
+         char *cp;
+@@ -1804,6 +1817,17 @@ static int zoneinfo_parse_zone(char **buf, struct zoneinfo_zone *zone) {
+ 
+         match_res = match_field(cp, ap, zoneinfo_zone_field_names, ZI_ZONE_FIELD_COUNT,
+             &val, &field_idx);
++        if (match_res == NO_MATCH && node_stats) {
++            match_res = match_field(cp, ap, zoneinfo_node_field_names, ZI_NODE_FIELD_COUNT,
++                &val, &field_idx);
++            if (match_res == PARSE_FAIL) {
++                return false;
++            }
++            if (match_res == PARSE_SUCCESS) {
++                node_stats->fields.arr[field_idx] += val;
++            }
++            continue;
++        }
+         if (match_res == PARSE_FAIL) {
+             return false;
+         }
+@@ -1874,12 +1898,32 @@ static int zoneinfo_parse(struct zoneinfo *zi) {
+     if ((buf = reread_file(&file_data)) == NULL) {
+         return -1;
+     }
++    /* Kernels before 4.8 have no per-node stats section */
++    bool legacy = strstr(buf, NODE_STATS_MARKER) == NULL;
+ 
+     for (line = strtok_r(buf, "\n", &save_ptr); line;
+          line = strtok_r(NULL, "\n", &save_ptr)) {
+         int node_id;
+         if (sscanf(line, "Node %d, zone %" STRINGIFY(LINE_MAX) "s", &node_id, zone_name) == 2) {
+             if (!node || node->id != node_id) {
++                if (legacy) {
++                    if (node) {
++                        node->zone_count = zone_idx + 1;
++                        node_idx++;
++                        if (node_idx == MAX_NR_NODES) {
++                            ALOGE("%s parse error", file_data.filename);
++                            return -1;
++                        }
++                    }
++                    node = &zi->nodes[node_idx];
++                    node->id = node_id;
++                    zone_idx = 0;
++                    if (!zoneinfo_parse_zone(&save_ptr, &node->zones[zone_idx], node)) {
++                        ALOGE("%s parse error", file_data.filename);
++                        return -1;
++                    }
++                    continue;
++                }
+                 line = strtok_r(NULL, "\n", &save_ptr);
+                 if (strncmp(line, NODE_STATS_MARKER, strlen(NODE_STATS_MARKER)) != 0) {
+                     /*
+@@ -1910,7 +1954,8 @@ static int zoneinfo_parse(struct zoneinfo *zi) {
+                 /* new zone is found */
+                 zone_idx++;
+             }
+-            if (!zoneinfo_parse_zone(&save_ptr, &node->zones[zone_idx])) {
++            if (zone_idx >= MAX_NR_ZONES ||
++                !zoneinfo_parse_zone(&save_ptr, &node->zones[zone_idx], legacy ? node : NULL)) {
+                 ALOGE("%s parse error", file_data.filename);
+                 return -1;
+             }
+@@ -2058,6 +2103,26 @@ static bool vmstat_parse_line(char *line, union vmstat *vs) {
+ 
+     match_res = match_field(cp, ap, vmstat_field_names, VS_FIELD_COUNT,
+         &val, &field_idx);
++    if (match_res == NO_MATCH) {
++        /* Before 4.8 these counters are per zone (pgscan_kswapd_dma, ...); add them up */
++        static const int per_zone_fields[] = {VS_PGSCAN_KSWAPD, VS_PGSCAN_DIRECT, VS_PGREFILL};
++        char *zone_sep = strrchr(cp, '_');
++
++        if (!zone_sep) {
++            return true;
++        }
++        *zone_sep = '\0';
++        for (int i : per_zone_fields) {
++            if (!strcmp(cp, vmstat_field_names[i])) {
++                if (!parse_int64(ap, &val)) {
++                    return false;
++                }
++                vs->arr[i] += val;
++                break;
++            }
++        }
++        return true;
++    }
+     if (match_res == PARSE_SUCCESS) {
+         vs->arr[field_idx] = val;
+     }
+@@ -2409,6 +2474,12 @@ static void stop_wait_for_proc_kill(bool finished) {
+         }
+     }
+ 
++    if (!pidfd_supported) {
++        /* a pid, not an fd: nothing was registered or opened */
++        last_kill_pid_or_fd = -1;
++        return;
++    }
++
+     /* unregister fd */
+     if (epoll_ctl(epollfd, EPOLL_CTL_DEL, last_kill_pid_or_fd, &epev)) {
+         // Log an error and keep going
+@@ -2450,6 +2521,13 @@ static void start_wait_for_proc_kill(int pid_or_fd) {
+     }
+ 
+     last_kill_pid_or_fd = pid_or_fd;
++    if (!pidfd_supported) {
++        /* no death notification without a pidfd; kill_timeout_ms ends the wait, if set */
++        if (kill_timeout_ms == 0) {
++            last_kill_pid_or_fd = -1;
++        }
++        return;
++    }
+ 
+     epev.events = EPOLLIN;
+     epev.data.ptr = (void *)&kill_done_hinfo;
+@@ -2795,7 +2873,7 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
+ 
+     union meminfo mi;
+     union vmstat vs;
+-    struct psi_data psi_data;
++    struct psi_data psi_data = {};
+     struct timespec curr_tm;
+     int64_t thrashing = 0;
+     bool swap_is_low = false;
+@@ -2999,7 +3077,7 @@ update_watermarks:
+     /* Find out which watermark is breached if any */
+     wmark = get_lowest_watermark(&mi, &watermarks);
+ 
+-    if (!psi_parse_mem(&psi_data)) {
++    if (fallback_timer_fd < 0 && !psi_parse_mem(&psi_data)) {
+         critical_stall = psi_data.mem_stats[PSI_FULL].avg10 > (float)stall_limit_critical;
+     }
+     /*
+@@ -3144,8 +3222,10 @@ update_watermarks:
+         if (critical_stall) {
+             min_score_adj = 0;
+         }
+-        psi_parse_io(&psi_data);
+-        psi_parse_cpu(&psi_data);
++        if (fallback_timer_fd < 0) {
++            psi_parse_io(&psi_data);
++            psi_parse_cpu(&psi_data);
++        }
+         int pages_freed = find_and_kill_process(min_score_adj, &ki, &mi, &wi, &curr_tm, &psi_data);
+         if (pages_freed > 0) {
+             killing = true;
+@@ -3646,12 +3726,87 @@ static void kernel_event_handler(int data __unused, uint32_t events __unused,
+     poll_kernel(kpoll_fd);
+ }
+ 
++/*
++ * Kernels without PSI (3.x, many 4.9) give no pressure events at all, so without this nothing
++ * would ever be killed. Run the PSI kill strategy from a timer instead; it reads meminfo, vmstat
++ * and zoneinfo, which every kernel has.
++ */
++
++static void fallback_timer_handler(int data, uint32_t events __unused,
++                                   struct polling_params *poll_params) {
++    uint64_t expirations;
++
++    if (read(fallback_timer_fd, &expirations, sizeof(expirations)) < 0 && errno != EAGAIN) {
++        ALOGE("Failed to read the fallback timer: %s", strerror(errno));
++    }
++    union psi_event_data event_data = {.level = (enum vmpressure_level)data};
++    __mp_event_psi(PSI, event_data, 0, poll_params);
++    /*
++     * Low swap or reclaim alone would keep this polling every 10 ms for as long as it lasts;
++     * without PSI poll fast only right after a kill, the timer covers the rest.
++     */
++    if (poll_params->update == POLLING_START && !is_kill_pending()) {
++        struct timespec now;
++
++        clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
++        if (get_time_diff_ms(&last_kill_tm, &now) > psi_window_size_ms) {
++            poll_params->update = POLLING_DO_NOT_CHANGE;
++        }
++    }
++}
++
++static bool init_fallback_timer() {
++    static struct event_handler_info fallback_hinfo = {VMPRESS_LEVEL_MEDIUM,
++                                                       fallback_timer_handler};
++    int interval_ms = GET_LMK_PROPERTY(int32, "fallback_poll_ms", 1000);
++    struct itimerspec its = {};
++    struct epoll_event epev;
++
++    if (interval_ms <= 0) {
++        return false;
++    }
++    fallback_timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
++    if (fallback_timer_fd < 0) {
++        ALOGE("timerfd_create failed: %s", strerror(errno));
++        return false;
++    }
++    its.it_interval.tv_sec = interval_ms / 1000;
++    its.it_interval.tv_nsec = (interval_ms % 1000) * 1000000L;
++    its.it_value = its.it_interval;
++    epev.events = EPOLLIN;
++    epev.data.ptr = (void *)&fallback_hinfo;
++    if (timerfd_settime(fallback_timer_fd, 0, &its, NULL) < 0 ||
++        epoll_ctl(epollfd, EPOLL_CTL_ADD, fallback_timer_fd, &epev) < 0) {
++        ALOGE("Failed to set up the fallback timer: %s", strerror(errno));
++        close(fallback_timer_fd);
++        fallback_timer_fd = -1;
++        return false;
++    }
++    maxevents++;
++    return true;
++}
++
++static void destroy_fallback_timer() {
++    if (fallback_timer_fd < 0) {
++        return;
++    }
++    if (epoll_ctl(epollfd, EPOLL_CTL_DEL, fallback_timer_fd, NULL) == 0) {
++        maxevents--;
++    }
++    close(fallback_timer_fd);
++    fallback_timer_fd = -1;
++}
++
+ static bool init_monitors() {
+     ALOGI("Wakeup counter is reset from %" PRIu64 " to 0", mp_event_count);
+     mp_event_count = 0;
+ 
+     if (!init_psi_monitors()) {
+         ALOGI("Failed to initialize PSI monitors");
++        if (init_fallback_timer()) {
++            ALOGI("Polling memory state instead of PSI");
++            monitors_initialized = true;
++        }
+         return true;
+     }
+ 
+@@ -3662,6 +3817,7 @@ static bool init_monitors() {
+ }
+ 
+ static void destroy_monitors() {
++    destroy_fallback_timer();
+     destroy_mp_psi(VMPRESS_LEVEL_CRITICAL);
+     destroy_mp_psi(VMPRESS_LEVEL_MEDIUM);
+     destroy_mp_psi(VMPRESS_LEVEL_LOW);
+@@ -3799,7 +3955,8 @@ static int init(void) {
+     maxevents++;
+ 
+     has_inkernel_module = !access(INKERNEL_MINFREE_PATH, W_OK);
+-    use_inkernel_interface = has_inkernel_module;
++    use_inkernel_interface =
++        has_inkernel_module && GET_LMK_PROPERTY(bool, "use_inkernel_interface", true);
+ 
+     if (use_inkernel_interface) {
+         ALOGI("Using in-kernel low memory killer interface");
+diff --git a/reaper.cpp b/reaper.cpp
+index 69b6a5e..aafee26 100644
+--- a/reaper.cpp
++++ b/reaper.cpp
+@@ -151,6 +151,8 @@ static bool kill_cgroup_or_process(const Reaper::target_proc& target) {
+         // Most, *but not all* processes are in their own cgroups managed by Android, for example
+         // children of adbd. For these processes, the best thing we can do is kill the individual
+         // process since we don't want to kill the entire cgroup.
++        // Kernels before 5.3 have no pidfds: kill by pid
++        if (target.pidfd < 0) return ::kill(target.pid, SIGKILL) == 0;
+         return pidfd_send_signal(target.pidfd, SIGKILL, NULL, 0) == 0;
+     }
+ 
+-- 
+2.53.0
+
